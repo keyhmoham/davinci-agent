@@ -17,7 +17,7 @@ mod tool;
 pub use broker::{Broker, BrokerError, DirectBroker, LoginStart};
 pub use client::{McpClient, McpError, Spec};
 pub use glama::{AuthType, CREDIT, Connector, Detail, DirTool, Glama, GlamaError, Page};
-pub use hub::{Candidate, DiscoverError, Found, HubConfig, McpHub, Need, Server, ServerView, Shortlist, SignIn, Source, ToolView};
+pub use hub::{Candidate, DiscoverError, Found, HubConfig, McpHub, Need, Server, ServerView, Shortlist, SignIn, Source, ToolDoc, ToolView};
 pub use mcpc::{McpcBroker, McpcConfig, find_mcpc};
 pub use remote::RemoteBroker;
 pub use tool::{server_name, server_of, tool_name};

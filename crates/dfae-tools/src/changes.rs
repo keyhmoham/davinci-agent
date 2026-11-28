@@ -99,7 +99,7 @@ fn normalise(p: &Path) -> PathBuf {
 /// A script (inline python/node/perl, or a heredoc) that writes, moves or removes files.
 static SCRIPT_WRITES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"open\([^)]*,\s*['"][wax+]|\.write_text\(|\.write_bytes\(|\.unlink\(|\.rename\(|\.replace\(|rmtree|os\.remove|os\.rmdir|shutil\.(?:move|copy)|writeFileSync|appendFileSync|renameSync|rmSync|unlinkSync|rmdirSync|fs\.(?:writeFile|rm|unlink|rename)\b"#,
+        r#"open\([^)]*,\s*['"][wax+]|\.write_text\(|\.write_bytes\(|\.unlink\(|\.rename\(|os\.replace\(|rmtree|os\.remove|os\.rmdir|shutil\.(?:move|copy)|writeFileSync|appendFileSync|renameSync|rmSync|unlinkSync|rmdirSync|fs\.(?:writeFile|rm|unlink|rename)\b"#,
     )
     .unwrap()
 });
@@ -159,8 +159,15 @@ fn shell(r: &Resolver, command: &str, out: &mut Vec<Change>) {
     }
     if SCRIPT_WRITES.is_match(command) {
         // each quote kind on its own: `"open('a.txt','w')"` holds a single-quoted name inside a double-quoted script
+        // only what reads as a path: the regex also matches the code between two quotes (`', base / 's2.json'] + [base / f'`), whose
+        // `[` read as a glob made it "the whole workspace" (seen: every script that wrote a new report refused); `str.replace` is no write
         for c in QUOTED.iter().flat_map(|q| q.captures_iter(command)) {
-            r.push(out, &c[1], "changes (from a script)");
+            let s = &c[1];
+            let pathlike = s.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '/' | '_' | '-' | '~'))
+                && !matches!(s, "." | ".." | "./" | "/");
+            if pathlike {
+                r.push(out, s, "changes (from a script)");
+            }
         }
     }
 }
@@ -256,5 +263,14 @@ mod tests {
         assert!(!named_in("Set up this project by following the setup instructions", "tests"));
         assert!(!named_in("run the latest tests_new suite", "tests"), "part of a longer name is not the name");
         assert!(!named_in("anything at all", "."));
+    }
+
+    #[test]
+    fn a_script_that_writes_a_new_report_changes_nothing_that_was_there() {
+        let d = ws();
+        let script = "python3 - <<'PY'\nimport json\nfrom pathlib import Path\nbase = Path('.dfae/out/x')\nfiles = [base / 's1.json', base / 's2.json'] + [base / f'r1_{i}.json' for i in range(3)]\nd = s.replace('Z', '+00:00')\nPath('reports/new.md').write_text('x')\nPY";
+        assert!(existing_changes("shell", &json!({"command": script}), d.path(), None).is_empty());
+        let edits = "python3 - <<'PY'\nopen('app.py', 'w').write('x')\nPY";
+        assert_eq!(existing_changes("shell", &json!({"command": edits}), d.path(), None).iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["app.py"]);
     }
 }

@@ -132,7 +132,13 @@ pub enum EventKind {
     McpSignInRequired {
         server: String,
         title: String,
+        /// The provider's authorization URL, as mcpc made it. Often several hundred characters: a terminal that clips or wraps it
+        /// hands the provider a broken `redirect_uri` ("Invalid redirect URI"). Show `link` instead.
         url: String,
+        /// A short link to this engine (`<DFAE_PUBLIC_URL>/v1/mcp/sign-in/<state>`) that redirects the browser to `url`: what the user
+        /// is given to open. Empty in events recorded before it existed.
+        #[serde(default)]
+        link: String,
         listing: Option<String>,
         /// How long the task waits, in seconds.
         wait_secs: u64,

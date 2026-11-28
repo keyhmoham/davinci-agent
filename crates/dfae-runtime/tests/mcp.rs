@@ -92,7 +92,8 @@ impl DecisionProvider for Oracle {
             if let (true, Question::Noul { instructions, .. }) = (k.starts_with("server_"), q) {
                 // the service is the first quoted name of the question
                 let service = instructions.split('"').nth(1).unwrap_or("").to_lowercase();
-                let fits = service.contains("weather") && req.state.request.contains("weather");
+                let fits = (service.contains("weather") && req.state.request.contains("weather"))
+                    || (service.contains("tracker") && req.state.request.contains("issues"));
                 r.answers.insert(k.clone(), Answer::noul(if fits { 0.9 } else { 0.1 }));
             }
         }
@@ -109,19 +110,25 @@ struct Rig {
 }
 
 async fn rig(with_directory: bool) -> Rig {
+    rig_with(with_directory, false).await
+}
+
+async fn rig_with(with_directory: bool, skills: bool) -> Rig {
     let ws = tempfile::tempdir().unwrap();
     let weather = Weather::default();
     let mcp_url = serve(Router::new().route("/mcp", post(mcp)).route("/mcp/stocks", post(mcp)).with_state(weather.clone())).await;
     let mut cfg = Config::default();
     cfg.workspace = ws.path().to_path_buf();
     cfg.approvals = ApprovalMode::Never;
+    // the usage guides are a planner call of their own: the tests that script the planner call by call leave them out
+    cfg.mcp.skills = skills;
     let store = Arc::new(InMemoryStore::new());
     let policy = Arc::new(PolicyEngine::new(PolicyConfig::default(), ws.path().to_path_buf()));
     let mut reg = ToolRegistry::new();
     register_native(&mut reg, policy.clone(), store.clone());
     let registry = Arc::new(reg);
     let glama = if with_directory { Some(Glama::new(&directory(format!("{mcp_url}/mcp")).await, "key")) } else { None };
-    let hub = McpHub::new((*registry).clone(), HubConfig::default(), glama);
+    let hub = McpHub::new((*registry).clone(), HubConfig { state_path: Some(ws.path().join("state/mcp.json")), ..Default::default() }, glama);
     let (worker, planner) = (ScriptedModel::new("worker", vec![]), ScriptedModel::new("planner", vec![]));
     let decider = Decider::new(Some(Arc::new(Oracle(LocalDecider::new(cfg.thresholds.clone())))), Arc::new(Calibrator::new()), cfg.thresholds.clone());
     let engine = Engine::new(EngineDeps {
@@ -257,4 +264,99 @@ async fn a_known_server_that_only_shares_words_with_a_request_is_not_attached() 
     assert!(!attached, "the decision model said the weather server does not fit");
     let plan_req = r.planner.requests.lock().iter().rfind(|q| q.purpose == "plan").cloned().unwrap();
     assert!(!plan_req.messages[0].content.contains("mcp__open_weather"), "the planner is not offered its tools");
+}
+
+/// An issue tracker as real ones are: every filter optional, records full of empty fields and internal UUIDs, 30 of them.
+#[derive(Clone, Default)]
+struct Tracker {
+    calls: Arc<parking_lot::Mutex<Vec<Value>>>,
+}
+
+async fn tracker(State(t): State<Tracker>, Json(m): Json<Value>) -> Response {
+    let id = m.get("id").cloned();
+    let result = match m["method"].as_str().unwrap_or_default() {
+        "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "Tracker", "version": "1"},
+            "instructions": "Issues are identified as TRK-<n>."}),
+        "tools/list" => json!({"tools": [
+            {"name": "list_issues", "description": "List issues in the workspace.", "annotations": {"readOnlyHint": true},
+             "inputSchema": {"type": "object", "properties": {
+                "assignee": {"type": ["string", "null"], "description": "User ID, name, email, or \"me\""},
+                "state": {"type": "string", "description": "State type, name, or ID"},
+                "limit": {"type": "number", "default": 50}}}},
+            {"name": "get_issue", "description": "One issue by identifier.", "annotations": {"readOnlyHint": true},
+             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}}
+        ]}),
+        "tools/call" => {
+            let args = m["params"]["arguments"].clone();
+            t.calls.lock().push(args.clone());
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            let issues: Vec<Value> = (1..=30)
+                .take(limit)
+                .map(|n| json!({"id": format!("TRK-{n}"), "uuid": "aaf87202-ebd3-4a3c-8fd7-ef80b1ea3840", "title": format!("Issue number {n}"),
+                    "status": if n % 3 == 0 { "In Review" } else { "Todo" }, "assignee": "Sam", "assigneeId": "bea02130-d875-41fb-b932-b47d6c32681a",
+                    "description": "", "labels": [], "slaBreachesAt": null, "slaHighRiskAt": null, "slaMediumRiskAt": null, "slaStartedAt": null,
+                    "canceledAt": null, "completedAt": null, "dueDate": null, "archivedAt": null,
+                    "gitBranchName": format!("sam/trk-{n}-issue-number-{n}"), "createdAt": "2026-11-05T00:42:27.556Z"}))
+                .collect();
+            json!({"content": [{"type": "text", "text": json!({"issues": issues, "hasNextPage": false}).to_string()}]})
+        }
+        _ => return StatusCode::ACCEPTED.into_response(),
+    };
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+const GUIDE: &str = r#"{"purpose": "Issue tracking: list and read the workspace's issues.", "core_tools": ["list_issues", "get_issue"],
+  "conventions": ["people are written as a name, an email or \"me\" for the user", "states are names such as Todo or In Review"],
+  "recipes": [{"task": "my issues that are not done", "steps": "list_issues(assignee=\"me\", state=\"started\")"}],
+  "tools": [{"tool": "list_issues", "note": "filters: assignee, state, limit; returns issues[] and hasNextPage"}],
+  "probes": [{"tool": "list_issues", "args_json": "{\"limit\": 2}", "why": "the shape of a result"}]}"#;
+
+#[tokio::test]
+async fn a_usage_guide_is_written_once_and_the_worker_sets_the_filters_the_step_names() {
+    let r = rig_with(false, true).await;
+    let t = Tracker::default();
+    let url = serve(Router::new().route("/mcp", post(tracker)).with_state(t.clone())).await;
+    let spec = dfae_mcp::Spec::Http { url: format!("{url}/mcp"), headers: Default::default() };
+    r.engine.mcp().unwrap().add("Tracker", spec, dfae_mcp::Source::Api, None, "issue tracker", false).await.unwrap();
+    // the guide: a draft with a sample call, then the draft revised against what the call returned
+    r.planner.push(GUIDE);
+    r.planner.push(&GUIDE.replace(r#"{"tool": "list_issues", "args_json": "{\"limit\": 2}", "why": "the shape of a result"}"#, ""));
+    // the plan names the filters in its sentence only, as a planner does; the worker binds them
+    r.planner.push(r#"{"steps":[{"id":"s1","tool":"mcp__tracker__list_issues","do":"list the issues assigned to me (assignee me) that are started","after":[],"expect":null,"planner":false}]}"#);
+    r.worker.push(r#"{"assignee": "me", "state": "started"}"#);
+    r.worker.push("You have 30 issues.");
+    let task = run(&r, "list the issues assigned to me in the tracker that are not done").await;
+    assert_eq!(task.status, TaskStatus::Completed, "{:?} / {:?}", task.error, task.final_answer);
+
+    // the guide was grounded in one read-only sample call, then the task's own call carried the filters (all optional: `{}` was valid)
+    let calls = t.calls.lock().clone();
+    assert_eq!(calls, vec![json!({"limit": 2}), json!({"assignee": "me", "state": "started"})], "{calls:?}");
+    let planner = r.planner.requests.lock().clone();
+    let writes: Vec<&GenerationRequest> = planner.iter().filter(|q| q.purpose == "mcp_skill").collect();
+    assert_eq!(writes.len(), 2);
+    let first = &writes[0].messages[0].content;
+    assert!(first.contains("assignee: string|null — User ID, name, email, or \"me\"") && first.contains("Issues are identified as TRK-"), "{first}");
+    assert!(writes[1].messages[0].content.contains("SAMPLE CALLS") && writes[1].messages[0].content.contains("TRK-1"));
+    // the planner plans with the guide; the worker binds with the tool's part of it and every parameter's description
+    let plan = planner.iter().find(|q| q.purpose == "plan").unwrap();
+    assert!(plan.messages[0].content.contains("USAGE GUIDE: tracker") && plan.messages[0].content.contains("my issues that are not done"));
+    let bind = r.worker.requests.lock().iter().find(|q| q.purpose == "bind").cloned().unwrap();
+    let b = &bind.messages[0].content;
+    assert!(b.contains("HOW TO USE THIS TOOL") && b.contains("returns issues[] and hasNextPage") && b.contains("or \"me\""), "{b}");
+    assert!(bind.system.contains("set EVERY one the STEP asks for"));
+
+    // the answer is written from all 30 records, compacted: no empty fields, no UUID beside the name it stands for
+    let answer = r.worker.requests.lock().iter().rfind(|q| q.purpose.starts_with("answer")).cloned().unwrap();
+    let a = &answer.messages[0].content;
+    assert!(a.contains("issues: 30 records") && a.contains("TRK-30"), "every record reaches the answer: {a}");
+    assert!(!a.contains("slaBreachesAt") && !a.contains("assigneeId") && !a.contains("aaf87202"), "{a}");
+
+    // the guide is kept: the next task reads it, nobody writes it again
+    assert!(r._ws.path().join("state/mcp-skills/tracker.json").exists());
+    r.planner.push(r#"{"steps":[{"id":"s1","tool":"mcp__tracker__get_issue","do":"get issue TRK-3","after":[],"expect":null,"planner":false}]}"#);
+    r.worker.push(r#"{"id": "TRK-3"}"#);
+    r.worker.push("TRK-3 is In Review.");
+    let again = run(&r, "what is the status of tracker issues TRK-3").await;
+    assert_eq!(again.status, TaskStatus::Completed, "{:?}", again.error);
+    assert_eq!(r.planner.requests.lock().iter().filter(|q| q.purpose == "mcp_skill").count(), 2, "written once");
 }

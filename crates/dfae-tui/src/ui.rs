@@ -504,14 +504,18 @@ pub fn timeline_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 Style::new(),
             ),
             EventKind::Warning { message } => push(badge("warn", WARN), message.clone(), Style::new().fg(WARN)),
-            EventKind::McpSignInRequired { title, url, wait_secs, .. } => {
+            EventKind::McpSignInRequired { title, url, link, wait_secs, .. } => {
                 push(
                     badge("sign in", WARN),
                     format!("{title} needs you to sign in. Open this link, sign in, and the task goes on by itself (waiting {} min):", wait_secs / 60),
                     Style::new().fg(WARN).bold(),
                 );
-                // the whole link, unclipped, on its own line: it must be copyable
-                out.push(Line::from(Span::styled(url.clone(), Style::new().fg(ACCENT).underlined())));
+                // the whole link on lines of its own, never clipped: a provider given a cut-off authorization URL refuses it
+                // ("Invalid redirect URI"). The short link (to this engine, which redirects) fits a line; an old event has only the long one.
+                let shown = if link.is_empty() { url } else { link };
+                for l in wrap_text(shown, width.saturating_sub(2)) {
+                    out.push(Line::from(Span::styled(l, Style::new().fg(ACCENT).underlined())));
+                }
                 out.push(Line::from(Span::styled(crate::SIGN_IN_HINT, Style::new().fg(DIM))));
             }
             EventKind::Validated { round, checks } => {

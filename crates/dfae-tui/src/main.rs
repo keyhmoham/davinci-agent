@@ -137,7 +137,8 @@ fn describe(e: &Event) -> Option<String> {
         ),
         EventKind::Model { purpose, prompt_tokens, completion_tokens, .. } => format!("model     {purpose} {prompt_tokens}→{completion_tokens} tok"),
         EventKind::Warning { message } => format!("warning   {message}"),
-        EventKind::McpSignInRequired { title, url, wait_secs, .. } => {
+        EventKind::McpSignInRequired { title, url, link, wait_secs, .. } => {
+            let url = if link.is_empty() { url } else { link };
             format!(
                 "sign in   {title} needs you to sign in — open this link; the task goes on by itself (waiting {} min):\n  {url}\n  {SIGN_IN_HINT}",
                 wait_secs / 60

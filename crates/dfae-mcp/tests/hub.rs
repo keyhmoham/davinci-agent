@@ -465,3 +465,65 @@ async fn live_sign_in_discovery() {
         }
     }
 }
+
+/// A broker that holds a sign-in for every server, and says whether it still works (`dead`).
+#[derive(Default)]
+struct SignedIn {
+    dead: std::sync::atomic::AtomicBool,
+    logouts: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl dfae_mcp::Broker for SignedIn {
+    fn kind(&self) -> &'static str {
+        "fake"
+    }
+    fn signs_in(&self) -> bool {
+        true
+    }
+    async fn open(&self, _server: &str, url: &str, headers: &std::collections::BTreeMap<String, String>) -> Result<Spec, dfae_mcp::BrokerError> {
+        Ok(Spec::Http { url: url.to_string(), headers: headers.clone() })
+    }
+    async fn close(&self, _server: &str) {}
+    async fn unauthorized(&self, _server: &str) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+    async fn signed_in(&self, _url: &str) -> bool {
+        true
+    }
+    async fn begin_login(&self, _url: &str) -> Result<dfae_mcp::LoginStart, dfae_mcp::BrokerError> {
+        Err(dfae_mcp::BrokerError::Unsupported("no".into()))
+    }
+    async fn deliver(&self, _state: &str, _query: &str) -> Result<(), dfae_mcp::BrokerError> {
+        Ok(())
+    }
+    async fn wait_login(&self, _state: &str, _timeout: std::time::Duration) -> Result<(), dfae_mcp::BrokerError> {
+        Ok(())
+    }
+    async fn logout(&self, _url: &str) {
+        self.logouts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_call_does_not_end_a_sign_in_that_still_holds() {
+    // every call is refused (401/403), as a call outside what the user may do is
+    let base = serve(Router::new().route("/mcp", post(login_wall))).await;
+    let broker = Arc::new(SignedIn::default());
+    let registry = ToolRegistry::new();
+    let hub = McpHub::with_broker(registry.clone(), HubConfig::default(), None, broker.clone());
+    hub.add("Linear", Spec::Http { url: format!("{base}/mcp"), headers: Default::default() }, Source::Api, None, "", false).await.unwrap();
+    let tool = registry.get("mcp__linear__get_forecast").unwrap();
+    let call = || tool.execute(json!({"city": "Paris"}), ctx());
+    // the agent's call is refused: that call fails, and the user stays signed in (no logout, the server and its tools stay)
+    assert!(call().await.is_err());
+    hub.forget_locked().await;
+    assert_eq!(broker.logouts.load(Ordering::SeqCst), 0, "a refused call is not the end of the sign-in");
+    assert!(hub.server("linear").is_some() && registry.meta("mcp__linear__get_forecast").is_some());
+    // mcpc says the sign-in itself no longer works (refresh failed): now it is forgotten, to be offered again
+    broker.dead.store(true, Ordering::SeqCst);
+    assert!(call().await.is_err());
+    hub.forget_locked().await;
+    assert_eq!(broker.logouts.load(Ordering::SeqCst), 1);
+    assert!(hub.server("linear").is_none());
+}

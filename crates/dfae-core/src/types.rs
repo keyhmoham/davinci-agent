@@ -679,6 +679,13 @@ pub struct TaskRecord {
     /// What went wrong before the plan was revised (one line each): the raw material of a lesson.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// How much effort the task was given (`light`, `standard`, `deep`) and why: chosen from the request's complexity.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// The request as the system reads it: goal, deliverables, acceptance checks, constraints and assumptions (see `brief`). The user's
+    /// own words in `goal` stay the authority.
+    #[serde(default)]
+    pub brief: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -714,6 +721,8 @@ impl TaskRecord {
             error: None,
             team: None,
             problems: vec![],
+            effort: None,
+            brief: None,
             created_at: now,
             updated_at: now,
         }

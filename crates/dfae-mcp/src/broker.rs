@@ -153,6 +153,14 @@ pub fn callback_params(query: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// The short link the user is given to sign in: `<public_url>/v1/mcp/sign-in/<state>`, which the engine redirects to the provider's
+/// authorization URL. That URL is often several hundred characters, and a terminal that clips or wraps it hands the provider a
+/// broken `redirect_uri`; this one fits on a line. `None` for a state that is not a plain token (then show the provider's URL).
+pub fn sign_in_link(public_url: &str, state: &str) -> Option<String> {
+    let plain = !state.is_empty() && state.len() <= 256 && state.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    plain.then(|| format!("{}/v1/mcp/sign-in/{state}", public_url.trim_end_matches('/')))
+}
+
 /// The `state` in a callback query, if any.
 pub fn callback_state(query: &str) -> Option<String> {
     callback_params(query).into_iter().find(|(k, _)| k == "state").map(|(_, v)| v).filter(|s| !s.is_empty())
@@ -161,6 +169,14 @@ pub fn callback_state(query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_link_is_short_and_only_for_plain_states() {
+        assert_eq!(sign_in_link("http://localhost:8080/", "592628676f24658f").as_deref(), Some("http://localhost:8080/v1/mcp/sign-in/592628676f24658f"));
+        assert_eq!(sign_in_link("http://h", "a/../b"), None);
+        assert_eq!(sign_in_link("http://h", "a?b"), None);
+        assert_eq!(sign_in_link("http://h", ""), None);
+    }
 
     #[test]
     fn only_the_oauth_parameters_of_a_callback_are_kept() {

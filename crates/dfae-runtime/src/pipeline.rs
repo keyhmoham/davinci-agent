@@ -89,6 +89,9 @@ impl Inner {
 
         // ---- 1. extraction (GLiNER + rules; agents inherit their slice) --------
         let entities = self.stage_extract(ctx, &goal).await;
+        // what the request names that is already there is input; what it names that is not is to be made (checked when the work is done)
+        *ctx.named_before.lock() =
+            planner::path_tokens(&goal).into_iter().filter(|p| !p.starts_with('/') && self.policy.workspace().join(p.trim_end_matches('/')).exists()).collect();
         // ---- 1b. conversation: what "it", "that file" and "my city" refer to ---------
         let is_member = ctx.rec.lock().await.team.as_ref().and_then(|t| t.link.as_ref()).is_some();
         let history = if is_member { Vec::new() } else { self.session_history(ctx).await };
@@ -105,6 +108,10 @@ impl Inner {
             routing.needs_tools = true;
         }
         ctx.rec.lock().await.route = Some(routing.clone());
+        // ---- 3a. effort, and the request restated as a brief when it is worth one ----
+        if !is_member {
+            self.stage_effort(ctx, &goal, &routing, &history).await;
+        }
         if self.cfg.economy_shadow_on() && !is_member && crate::shadow::sampled(&ctx.id, self.cfg.shadow_eval) {
             self.shadow_evaluate(ctx, &state, &routing).await;
         }
@@ -195,7 +202,9 @@ impl Inner {
         let plan = match (&skill, mode) {
             (Some(s), _) if matches!(req.mode, ModeRequest::Auto | ModeRequest::Direct) && !(mode == ExecMode::Direct && s.plan.has_reasoning()) => {
                 ctx.rec.lock().await.skill_id = Some(s.memory_id.clone());
-                s.plan.clone()
+                let mut plan = s.plan.clone();
+                self.script_numbers(ctx, &mut plan.steps).await;
+                plan
             }
             (_, ExecMode::Direct) => match &calls {
                 Some(c) => planner::plan_from_calls(&goal, c),
@@ -225,15 +234,23 @@ impl Inner {
             }
         }
         // bounded plan sanity check by the decision layer (recorded; hard rules live in policy)
+        let mut plan = plan;
         {
             let mut pstate = state.clone();
             pstate.plan_facts = Some(self.plan_facts(&plan));
             let p = self.note(ctx, self.decider.assess_plan(pstate).await).await;
-            if p < 0.3 {
+            if p < 0.3 && plan.source == PlanSource::Quick && self.models.has(Tier::Planner) {
+                // a one-step plan made without a planner, that the decision layer doubts, is not run to see: the planner plans it (seen:
+                // "tell me the time" as `http_get` with no URL, p=0.04, run anyway, failed)
+                self.emit(ctx, EventKind::Warning { message: format!("the one-step plan looks wrong (p={p:.2}): the planner model plans it instead") }).await;
+                let (planned, used) = self.stage_model_plan(ctx, ExecMode::Escalated, &goal, &entities, &state, calls.as_deref()).await?;
+                mode = used;
+                ctx.rec.lock().await.mode = Some(mode);
+                plan = planned;
+            } else if p < 0.3 {
                 self.emit(ctx, EventKind::Warning { message: format!("decision layer doubts this plan (p={p:.2}); execution continues under policy") }).await;
             }
         }
-        let mut plan = plan;
         // new work goes into a directory of its own, whatever the plan wrote (coding plan B3): the workspace is not rewound between tasks,
         // and an old project's leftovers (a stray tsconfig, page.jsx beside page.tsx) were inherited by every attempt
         self.own_directory(ctx, &goal, &mut plan).await;
@@ -276,7 +293,8 @@ impl Inner {
             loop {
                 let findings = self.stage_validate(ctx, goal, round).await;
                 let failed: Vec<&crate::validate::Finding> = findings.iter().filter(|f| !f.ok).collect();
-                let brief = (!failed.is_empty()).then(|| crate::validate::repair_brief(&failed));
+                let own = crate::validate::own_tests(&ctx.rec.lock().await.clone());
+                let brief = (!failed.is_empty()).then(|| crate::validate::repair_brief(&failed, &own));
                 *ctx.validation.lock() = findings.clone();
                 let Some(brief) = brief else { break };
                 if round >= self.cfg.validate.rounds || self.is_cancelled(ctx).await {
@@ -325,6 +343,14 @@ impl Inner {
         // a continuation that was tried and not given (the planner could not be reached, or added nothing) left the task `Recovering`, from
         // which it cannot complete: it stayed non-terminal for good although its answer was given
         self.set_status(ctx, TaskStatus::Verifying).await;
+        // a task whose result was checked and found not to do what was asked has not completed, whatever its steps reported: its status
+        // says so (seen: five tasks "completed" with their verification failed, one with no project made at all)
+        if exec_err.is_none() && verification.status == VerificationStatus::Failed && !verification.failed_checks.is_empty() {
+            exec_err = Some(format!(
+                "the result was checked and does not do what was asked: {}",
+                verification.failed_checks.iter().take(3).map(|c| tokens::truncate_tokens(c, 40)).collect::<Vec<_>>().join("; ")
+            ));
+        }
         ctx.rec.lock().await.verification = Some(verification);
         let mode = ctx.rec.lock().await.mode.unwrap_or(mode);
         self.stage_answer(ctx, mode, exec_err.as_deref()).await;
@@ -542,6 +568,57 @@ impl Inner {
 
     /// Does the request lean on something said earlier ("it", "that file", "my city")? The decision model is shown what
     /// exists and decides whether and which; the code then makes that explicit before anything else reads the request.
+    /// How much effort the request gets (see `brief::Effort`), and its brief. The brief is one small call of the worker model, made only
+    /// for requests complex enough that a misread costs more than it does.
+    async fn stage_effort(&self, ctx: &Arc<TaskCtx>, goal: &str, routing: &Routing, history: &[TaskRecord]) {
+        use crate::brief::{BRIEF_MIN_COMPLEXITY, BRIEF_SYSTEM, Effort, corrected, render, schema};
+        let effort = Effort::from_complexity(routing.complexity);
+        let deep_build = effort == Effort::Deep && routing.changes;
+        {
+            let mut r = ctx.rec.lock().await;
+            r.effort = Some(format!("{} (complexity {:.2})", effort.as_str(), routing.complexity));
+            // a project is given the project's budget from the start, not after its first build has been seen
+            if deep_build {
+                r.budget.for_project();
+            }
+        }
+        let wanted = match self.cfg.brief.as_str() {
+            "off" => false,
+            "always" => true,
+            _ => effort != Effort::Light && routing.complexity >= BRIEF_MIN_COMPLEXITY && routing.needs_tools && routing.smalltalk.is_none(),
+        };
+        let mut detail = format!("{} effort (complexity {:.2}){}", effort.as_str(), routing.complexity, if deep_build { ", project budget" } else { "" });
+        if wanted && let Some(tier) = self.pick_tier(ExecMode::Assisted) {
+            let recent: Vec<String> = history
+                .iter()
+                .rev()
+                .take(2)
+                .rev()
+                .map(|t| format!("user: {} → assistant: {}", tokens::truncate_tokens(&t.goal, 40), tokens::truncate_tokens(t.final_answer.as_deref().unwrap_or(""), 60)))
+                .collect();
+            let mut user = format!("REQUEST: {}", tokens::truncate_tokens(goal, 1500));
+            if !recent.is_empty() {
+                user.push_str(&format!("\nEARLIER IN THE CONVERSATION: {}", recent.join(" | ")));
+            }
+            let mut req = self.gen_request(tier, BRIEF_SYSTEM, user, "brief");
+            req.json = true;
+            req.schema = Some(schema());
+            req.schema_strict = true;
+            req.max_tokens = req.max_tokens.max(700);
+            if let Ok(v) = self.gen_json(ctx, tier, req).await
+                && let Some(mut b) = render(&v)
+            {
+                if let Some(c) = corrected(&v, goal) {
+                    b = format!("Request, typos fixed: {c}\n{b}");
+                }
+                ctx.base_ctx.lock().brief = Some(b.clone());
+                ctx.rec.lock().await.brief = Some(b.clone());
+                detail.push_str(&format!("; brief: {}", tokens::truncate_tokens(b.lines().find(|l| l.starts_with("Goal:")).unwrap_or(""), 40)));
+            }
+        }
+        self.emit(ctx, EventKind::Phase { phase: "effort".into(), detail }).await;
+    }
+
     async fn stage_resolve(&self, ctx: &Arc<TaskCtx>, goal: String, entities: Vec<Entity>, history: &[TaskRecord]) -> (String, Vec<Entity>) {
         let facts = session::facts_from(history.iter());
         let own_place = entities.iter().find(|e| e.label == "location").map(|e| e.text.clone());
@@ -651,7 +728,7 @@ impl Inner {
             .map(|l| l.upstream.iter().map(|u| (u.label.clone(), u.summary.clone())).collect())
             .unwrap_or_default();
         let artifacts = session::artifacts_from(history);
-        *ctx.base_ctx.lock() = ContextBase { memories: ranked, prior_turns: prior, turns, artifacts, upstream, template: None };
+        *ctx.base_ctx.lock() = ContextBase { memories: ranked, prior_turns: prior, turns, artifacts, upstream, template: None, brief: None };
         if profile != ContextProfile::Minimal {
             ctx.rec.lock().await.retrieved = refs.clone();
             self.emit(ctx, EventKind::Retrieval { items: refs }).await;
@@ -698,7 +775,7 @@ impl Inner {
             upstream: &base.upstream,
             profile,
         });
-        let mut text = pkg.render();
+        let mut text = format!("{}\n{}", now_line(self.cfg.routines.timezone.as_deref()), pkg.render());
         // a custom agent works as its instructions say: every model it calls is told first
         if let Some(p) = r.team.as_ref().and_then(|t| t.link.as_ref()).and_then(|l| l.profile.as_ref()).filter(|p| !p.instructions.is_empty()) {
             text = format!(
@@ -772,8 +849,12 @@ impl Inner {
             if skill.intent && skills::shape(&skill.masked_request) != skills::shape(&masked_now) {
                 continue;
             }
-            if let Some(plan) =
-                skills::instantiate(&skill, goal, entities).filter(|p| p.steps.iter().filter_map(|s| s.tool.as_deref()).all(|t| ctx.in_scope(t)))
+            // a plan learnt without the outside service this task has attached does not use it, and the service is why it is attached
+            let attached: Vec<String> = ctx.mcp.lock().iter().cloned().collect();
+            let uses_attached = |p: &Plan| p.steps.iter().filter_map(|s| s.tool.as_deref()).any(|t| dfae_mcp::server_of(t).is_some_and(|s| attached.iter().any(|a| a == s)));
+            if let Some(plan) = skills::instantiate(&skill, goal, entities)
+                .filter(|p| p.steps.iter().filter_map(|s| s.tool.as_deref()).all(|t| ctx.in_scope(t)))
+                .filter(|p| attached.is_empty() || uses_attached(p))
             {
                 return Some(SkillMatch { memory_id: c.item.id, similarity: c.similarity, plan });
             }
@@ -804,12 +885,10 @@ impl Inner {
             // how hard the planner thinks: as hard as the request is (the decision model's complexity score)
             let complexity = ctx.rec.lock().await.route.as_ref().map(|r| r.complexity).unwrap_or(0.5);
             let p = &self.cfg.planner;
-            let effort = if complexity < 0.25 {
-                p.reasoning_simple.clone().or_else(|| p.reasoning.clone())
-            } else if complexity > 0.75 {
-                p.reasoning_complex.clone().or_else(|| p.reasoning.clone())
-            } else {
-                p.reasoning.clone()
+            let effort = match crate::brief::Effort::from_complexity(complexity) {
+                crate::brief::Effort::Light => p.reasoning_simple.clone().or_else(|| p.reasoning.clone()),
+                crate::brief::Effort::Deep => p.reasoning_complex.clone().or_else(|| p.reasoning.clone()),
+                crate::brief::Effort::Standard => p.reasoning.clone(),
             };
             *ctx.planner_effort.lock() = effort;
         }
@@ -1174,11 +1253,35 @@ impl Inner {
             None => prompts::plan_request(ctx_text, max_steps),
             Some((state, problem, prefix)) => prompts::patch_request(ctx_text, state, problem, prefix, max_steps),
         };
+        if let Some(b) = ctx.base_ctx.lock().brief.clone() {
+            user.push_str(&format!("\nBRIEF (the system's reading of the request; where it differs, the request's own words win):\n{b}"));
+        }
         if !extra.is_empty() {
             user.push_str(&format!("\nEXTRA TOOLS (this task only):\n{}", self.tools.catalog_lines(&extra)));
+            // how those tools are used, per server: which to call for what, how their arguments are written, what went wrong before
+            let mut servers: Vec<String> = ctx.mcp.lock().iter().cloned().collect();
+            servers.sort();
+            for s in servers {
+                if let Some(skill) = self.known_skill(&s) {
+                    let visible: Vec<String> = extra.iter().filter(|t| dfae_mcp::server_of(t) == Some(s.as_str())).cloned().collect();
+                    user.push_str(&format!("\n{}", skill.for_planner(&visible)));
+                }
+            }
         }
         if !unavailable.is_empty() {
             user.push_str(&format!("\nNOT AVAILABLE IN THIS TASK: {}", unavailable.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        // where the whole output of each step will be: what a script computing over many records reads
+        if !extra.is_empty() || native.iter().any(|n| n == "http_get") {
+            user.push_str(&format!(
+                "\nSTEP OUTPUT FILES: the whole output of a step that reads an outside service or the web is saved as {} (or .txt when it is not JSON), sN being the step's id.",
+                crate::executor::step_output_pattern(&ctx.id)
+            ));
+        }
+        let withdrawn = ctx.withdrawn.lock().clone();
+        if !withdrawn.is_empty() {
+            let list = withdrawn.iter().map(|(t, why)| format!("{t} ({why})")).collect::<Vec<_>>().join("; ");
+            user.push_str(&format!("\nWITHDRAWN (failed the same way whatever they were asked; reach the information another way): {list}"));
         }
         // saved custom agents the plan may delegate to (none: nothing is said, nothing is paid); an agent itself delegates to no one
         if ctx.depth == 0 {
@@ -1208,9 +1311,30 @@ impl Inner {
     /// Everything code can do for a freshly parsed plan before a model is asked again:
     /// fix arguments, admit harmless tools the selector missed, drop dangling dependencies,
     /// then validate (and, on the first attempt, check that a request to change something plans a change).
+    /// Numbers computed from fetched data are computed by scripts (`planner::compute_with_scripts`), in every plan: the planner's, and a
+    /// learnt plan replayed (seen: a replayed plan that still had its report typed by a model).
+    async fn script_numbers(&self, ctx: &Arc<TaskCtx>, steps: &mut Vec<Step>) {
+        // the shell may not be among the tools chosen for the request ("analyze my Linear workspace" reads as a lookup), but computing over
+        // what was fetched needs it: it is admitted for that when this task may use it at all
+        let mut allowed = ctx.allowed.lock().clone();
+        let shell_admitted = !allowed.iter().any(|a| a == "shell") && self.tools.meta("shell").is_some() && ctx.in_scope("shell");
+        if shell_admitted {
+            allowed.push("shell".into());
+        }
+        let task = ctx.id.clone();
+        let scripted = planner::compute_with_scripts(steps, &self.tools, &allowed, &|id| Self::output_file(&task, id, true));
+        if shell_admitted && steps.iter().any(|s| s.tool.as_deref() == Some("shell")) {
+            ctx.allowed.lock().push("shell".into());
+        }
+        if !scripted.is_empty() {
+            self.emit(ctx, EventKind::Repaired { step_id: "plan".into(), note: scripted.join("; ") }).await;
+        }
+    }
+
     async fn finish_plan(&self, ctx: &Arc<TaskCtx>, mut steps: Vec<Step>, goal: &str, expect_effect: bool) -> Result<Vec<Step>, Vec<String>> {
         self.repair_plan_args(ctx, &mut steps, goal).await;
         self.admit_readonly_tools(ctx, &steps).await;
+        self.script_numbers(ctx, &mut steps).await;
         let split = planner::split_multi_file_steps(&mut steps, self.policy.workspace());
         if !split.is_empty() {
             self.emit(ctx, EventKind::Repaired { step_id: "plan".into(), note: split.join("; ") }).await;
@@ -1719,6 +1843,9 @@ impl Inner {
         } else if verified
             && matches!(rec.mode, Some(ExecMode::Assisted) | Some(ExecMode::Escalated))
             && rec.usage.replans == 0
+            // every step ran, and the reply says the request could not be done: that is no way to do it (seen: "no Linear access is
+            // available", learnt, and replayed for the same request once the Linear server was there)
+            && !rec.final_answer.as_deref().is_some_and(reports_failure)
             && let Some(plan) = &rec.plan
             && let Some(skill) = skills::crystallize(&rec.goal, &rec.entities, plan)
         {
@@ -1731,3 +1858,34 @@ impl Inner {
 
 #[allow(dead_code)]
 fn _assert_send(_: &Decided<()>) {}
+
+/// `NOW: 2026-11-28 (Saturday) 10:15 UTC`: what "today", "last week" and "older than two weeks" are relative to. A model that is not told
+/// guesses from its training data (seen: "none of the issues created on 2026-11-05 is more than 14 days old", on 2026-11-28).
+pub(crate) fn now_line(timezone: Option<&str>) -> String {
+    let now = chrono::Utc::now();
+    match timezone.and_then(|t| t.parse::<chrono_tz::Tz>().ok()) {
+        Some(tz) => format!("NOW: {} ({})", now.with_timezone(&tz).format("%Y-%m-%d (%A) %H:%M"), tz.name()),
+        None => format!("NOW: {} UTC", now.format("%Y-%m-%d (%A) %H:%M")),
+    }
+}
+
+/// A reply that says the request was not done ("could not", "no access is available", "unable to"): its plan is not a way to do it.
+pub(crate) fn reports_failure(answer: &str) -> bool {
+    static FAILED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\W*(?:failed|could not|couldn't|cannot|can't|unable to|not possible)|\b(?:could not (?:be )?(?:complete|retriev|access|find|determin)|no \w+ (?:access|data|credentials) (?:is|are|was|were) available|is not available|are not available|unable to (?:access|retrieve|complete))").unwrap()
+    });
+    FAILED.is_match(answer)
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::reports_failure;
+
+    #[test]
+    fn a_reply_that_says_it_failed_is_recognised() {
+        assert!(reports_failure("Failed: no Linear access is available — the evidence shows linear: not found"));
+        assert!(reports_failure("The issue data could not be retrieved, so no table was written."));
+        assert!(!reports_failure("Wrote reports/linear-stats.md: Shayan completed 25 issues, Keyhan 14."));
+        assert!(!reports_failure("DEC-52 is In Review; it has no comments."));
+    }
+}

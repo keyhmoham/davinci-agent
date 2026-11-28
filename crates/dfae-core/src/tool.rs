@@ -151,6 +151,15 @@ impl ToolMetadata {
                         return Err(format!("missing required argument '{}'", p.name));
                     }
                 }
+                // an empty required text is no value: `url: ""`, `path: ""`, `command: " "` cannot be what a step meant
+                // (content may be empty: `new_string: ""` deletes, `content: ""` makes an empty file)
+                Some(Value::String(s))
+                    if p.required
+                        && s.trim().is_empty()
+                        && !matches!(p.name.as_str(), "content" | "new_string" | "text" | "body" | "replacement" | "value" | "input" | "stdin" | "data") =>
+                {
+                    return Err(format!("missing required argument '{}' (it is empty)", p.name));
+                }
                 Some(v) => {
                     let ok = match p.ty {
                         ParamType::String => v.is_string(),
@@ -222,4 +231,39 @@ pub trait Tool: Send + Sync {
 /// Convenience for tools: pull a typed argument.
 pub fn arg_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, ToolError> {
     v.get(k).and_then(|x| x.as_str()).ok_or_else(|| ToolError::new(ErrorKind::InvalidArgs, format!("missing string argument '{k}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta(params: Vec<ParamSpec>) -> ToolMetadata {
+        ToolMetadata {
+            name: "t".into(),
+            description: String::new(),
+            category: "x".into(),
+            risk: Risk::Low,
+            requires_approval: false,
+            side_effects: false,
+            reversible: true,
+            cost_class: "low".into(),
+            params,
+            keywords: vec![],
+            direct_patterns: vec![],
+            cacheable: false,
+            contract: vec![],
+        }
+    }
+
+    #[test]
+    fn an_empty_required_text_is_missing_but_empty_content_is_content() {
+        let get = meta(vec![ParamSpec::new("url", ParamType::String, true, "")]);
+        assert!(get.validate_args(&json!({"url": ""})).unwrap_err().contains("empty"));
+        assert!(get.validate_args(&json!({"url": "https://example.com"})).is_ok());
+        let edit = meta(vec![ParamSpec::new("path", ParamType::String, true, ""), ParamSpec::new("new_string", ParamType::String, true, "")]);
+        assert!(edit.validate_args(&json!({"path": "a.py", "new_string": ""})).is_ok(), "an edit that deletes text");
+        let opt = meta(vec![ParamSpec::new("team", ParamType::String, false, "")]);
+        assert!(opt.validate_args(&json!({"team": ""})).is_ok(), "only required ones");
+    }
 }

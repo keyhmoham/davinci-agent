@@ -40,6 +40,7 @@ pub fn register_native(reg: &mut ToolRegistry, policy: Arc<PolicyEngine>, memory
 pub(crate) fn enforce(policy: &PolicyEngine, meta: &ToolMetadata, args: &Value) -> Result<(), ToolError> {
     match policy.check(meta, args, false) {
         PolicyDecision::Deny(m) => Err(ToolError::policy(m)),
+        PolicyDecision::Invalid(m) => Err(ToolError::new(ErrorKind::InvalidArgs, m)),
         _ => Ok(()),
     }
 }

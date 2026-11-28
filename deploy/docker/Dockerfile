@@ -32,7 +32,7 @@ RUN sed -i 's|https://|http://|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini procps findutils diffutils grep coreutils \
+ && apt-get install -y --no-install-recommends procps findutils diffutils grep coreutils \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --create-home --shell /usr/sbin/nologin dfae \
  && mkdir -p /workspace && chown dfae:dfae /workspace
@@ -75,7 +75,9 @@ USER dfae
 WORKDIR /workspace
 EXPOSE 8080
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=12 CMD ["dfae-server", "healthcheck"]
-ENTRYPOINT ["/usr/bin/tini", "--", "dfae-server"]
+# no tini: dfae-server is its own init (PID 1), and a non-dumpable one, so the agent's commands, which run as this same user, cannot
+# read the keys in its environment from /proc/1/environ (crates/dfae-server/src/init.rs)
+ENTRYPOINT ["dfae-server"]
 
 # --- MCP sign-in broker -------------------------------------------------------------
 # mcpc (https://github.com/apify/mcpc) authenticates and holds the engine's remote MCP sessions. It runs here, not in the engine's
@@ -86,8 +88,9 @@ ARG NODE_VERSION=lts
 # the mcpc release the engine is tested with (dfae_mcp::mcpc::MCPC_VERSION)
 ARG MCPC_VERSION=0.8.0
 COPY deploy/docker/install-node.sh /tmp/install-node.sh
+# libatomic1: the official Node.js binaries link against it (the slim base does not have it); it stays after the purge below
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl jq xz-utils \
+ && apt-get install -y --no-install-recommends libatomic1 curl jq xz-utils \
  && /tmp/install-node.sh "$NODE_VERSION" /usr/local \
  && npm install -g "@apify/mcpc@${MCPC_VERSION}" --no-audit --no-fund \
  && apt-get purge -y curl jq xz-utils && apt-get autoremove -y \
@@ -102,7 +105,7 @@ ENV DFAE_MCPC_HOME=/var/lib/mcpc \
 USER mcpc
 EXPOSE 8091 8092
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=12 CMD ["dfae-server", "healthcheck"]
-ENTRYPOINT ["/usr/bin/tini", "--", "dfae-server", "mcpc-broker"]
+ENTRYPOINT ["dfae-server", "mcpc-broker"]
 
 # --- terminal client -------------------------------------------------------------
 FROM runtime-base AS tui

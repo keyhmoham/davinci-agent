@@ -10,6 +10,10 @@ pub enum PolicyDecision {
     Allow,
     RequireApproval(String),
     Deny(String),
+    /// The arguments are not well formed (a URL with no scheme or no host, an empty one): a mistake to correct, not something the policy
+    /// refuses. A refusal is never retried or worked around; a malformed argument is (seen: `url: ""` for "tell me the time", reported as
+    /// a policy denial, and the task ended instead of being re-planned).
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,8 +418,12 @@ impl PolicyEngine {
         if self.own_server(url) {
             return PolicyDecision::Allow;
         }
+        if url.trim().is_empty() || !url.contains("://") {
+            return PolicyDecision::Invalid(format!("'{}' is not a URL: it needs a scheme and a host (https://host/path)", url.trim()));
+        }
         let host = match self.public_host(url) {
             Ok(h) => h,
+            Err(e) if e.contains("no host") => return PolicyDecision::Invalid(e),
             Err(e) => return PolicyDecision::Deny(e),
         };
         if self.cfg.network.allowed_domains.iter().any(|d| domain_matches(d, &host)) {
@@ -708,6 +716,9 @@ mod tests {
         assert!(matches!(c("file:///etc/passwd"), PolicyDecision::Deny(_)));
         assert!(matches!(c("https://user:pw@example.com/"), PolicyDecision::Deny(_)));
         assert!(matches!(c("https://evilexample.com/"), PolicyDecision::RequireApproval(_)));
+        assert!(matches!(c(""), PolicyDecision::Invalid(_)), "no URL is a mistake, not a refusal");
+        assert!(matches!(c("example.com/page"), PolicyDecision::Invalid(_)));
+        assert!(matches!(c("https:///x"), PolicyDecision::Invalid(_)));
     }
 
     #[test]

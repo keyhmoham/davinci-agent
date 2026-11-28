@@ -231,6 +231,8 @@ impl Inner {
                             evidence: s.error.clone().unwrap_or_default(),
                         });
                     }
+                    // a step left out on purpose is no gap: a fix the step agent tried (kept as history), a page there was no more of
+                    StepStatus::Skipped if s.how.as_deref() == Some("step-agent") || s.summary.as_deref().is_some_and(|m| m.starts_with("no further page")) => {}
                     StepStatus::Skipped | StepStatus::Cancelled => {
                         skipped += 1;
                         checks.push(CheckResult {
@@ -275,7 +277,11 @@ impl Inner {
                 steps_total: total,
                 checks_passed,
                 checks_failed,
-                evidence: answer::evidence_block(&rec, 300), // the decision model is self-hosted: show it the evidence
+                // the decision model is self-hosted: show it the evidence, and what "done" means when the request was restated with checks
+                evidence: match rec.brief.as_deref().and_then(|b| b.lines().find(|l| l.starts_with("Acceptance:"))) {
+                    Some(a) => format!("{a}\n{}", answer::evidence_block(&rec, 300)),
+                    None => answer::evidence_block(&rec, 300),
+                },
             });
             Some(self.note(ctx, self.decider.assess_completion(st).await).await)
         } else {

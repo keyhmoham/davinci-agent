@@ -117,6 +117,23 @@ pub(crate) fn implies_background(description: &str, command: &str) -> bool {
 /// Does this command only look (`command -v node npm nvm; npm --version`, `ls`, `cat package.json`)? A non-zero exit of such a command is
 /// a finding ("nvm is not installed"), not a failed step (coding plan X8). Every part of it must be an inspection; anything that could
 /// change state (an installer, `rm`, a redirect into a file, a build or test runner, a script) makes it a real command.
+/// A command (or, for a step not bound yet, its sentence) that only checks: runs tests, a build, a linter or type check, or looks
+/// around — and changes nothing. A plan whose only "effect" is such a step makes no change (seen: a refactor written as a thinking step,
+/// then `pytest`, and a reply that said it was refactored).
+pub(crate) fn check_only(text: &str) -> bool {
+    static CHECK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:pytest|unittest|vitest|jest|mocha|go (?:test|vet)|cargo (?:test|check|clippy)|npm (?:test|run (?:test|build|lint|typecheck|check))|npx (?:vitest|jest|tsc|eslint)|tsc|eslint|ruff|mypy|flake8|pylint|py_compile|make (?:test|check)|test suite|tests?|build|lint|type.?check|compile|verify|--version)\b").unwrap()
+    });
+    static CHANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:write|writes|create|creates|add|edit|modify|refactor|move|rename|delete|remove|install|implement|fix|generate|scaffold|init|commit|apply|patch|mkdir|cp|mv|rm|tee|touch|update|replace|split|extract|start|serve|deploy)\b|sed\s+-i|>>?\s*\S").unwrap()
+    });
+    // `2>&1` and `> /dev/null` move output, they write no file
+    static NOT_A_WRITE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\d*>>?&\d|&>\s*/dev/null|\d*>>?\s*/dev/null").unwrap());
+    let text = NOT_A_WRITE.replace_all(text, " ");
+    probe_like(&text) || (CHECK.is_match(&text) && !CHANGE.is_match(&text))
+}
+
 pub(crate) fn probe_like(command: &str) -> bool {
     const LOOK: &[&str] = &[
         "command",
@@ -211,7 +228,154 @@ pub(crate) fn content_like(description: &str) -> bool {
 
 /// The tool as the binding model sees it: its required parameters, the optional text ones, and the optional numbers and flags the
 /// step names; the rest is left to the tool's defaults. (Digits in the step are no reason: a port is not a timeout.)
+/// `name=value` pairs a sentence gives for the tool's own parameters (`team="Decillion"`, `limit=250`, `includeArchived=true`), typed as
+/// the parameters are. Words that are not parameter names are ignored.
+pub(crate) fn named_values(text: &str, meta: &ToolMetadata) -> Vec<(String, Value)> {
+    static PAIR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s,;)"'`]+))"#).unwrap()
+    });
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for c in PAIR.captures_iter(text) {
+        let Some(p) = meta.params.iter().find(|p| p.name == c[1]) else { continue };
+        if out.iter().any(|(k, _)| *k == p.name) {
+            continue;
+        }
+        let raw = c.get(2).or(c.get(3)).or(c.get(4)).or(c.get(5)).map(|m| m.as_str().trim_end_matches('.')).unwrap_or("");
+        let v = match p.ty {
+            ParamType::Integer => raw.parse::<i64>().ok().map(Value::from),
+            ParamType::Number => raw.parse::<f64>().ok().map(Value::from),
+            ParamType::Boolean => raw.parse::<bool>().ok().map(Value::from),
+            ParamType::String => (!raw.is_empty()).then(|| Value::String(raw.to_string())),
+        };
+        if let Some(v) = v {
+            out.push((p.name.clone(), v));
+        }
+    }
+    out
+}
+
+/// A step whose purpose is to see what fails: its failing is what it was for.
+pub(crate) fn diagnostic(description: &str) -> bool {
+    static SEE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:capture|collect|record|see|show|find|identify|inspect|get|read|list|reproduce|observe)\b[^.;]{0,50}\b(?:failures?|failing|errors?|what fails|tracebacks?|the failure output)\b").unwrap()
+    });
+    static FIX: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:fix|until|must pass|all pass|make (?:them|it|the tests) pass|verify)\b").unwrap());
+    SEE.is_match(description) && !FIX.is_match(description)
+}
+
+/// A rewrite of an existing source file that throws away what it should keep: a definition the old file had that the new one lacks
+/// (unless the step says to remove or rename it), or, for a fix, most of the old lines. `None` when the rewrite keeps what it should.
+pub(crate) fn lost_in_rewrite(path: &str, old: &str, new: &str, step: &str) -> Option<String> {
+    if !code_file(path) || old.lines().filter(|l| !l.trim().is_empty()).count() < 8 {
+        return None;
+    }
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:def|class|fn|function|struct|enum|trait|interface|type|func)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    let names = |t: &str| -> Vec<String> { outline(t).lines().filter_map(|l| NAME.captures(l).map(|c| c[1].to_string())).collect() };
+    let new_names = names(new);
+    let step_l = step.to_lowercase();
+    let dropping = ["remove", "delete", "rename", "replace", "drop"].iter().any(|w| step_l.contains(w));
+    let lost: Vec<String> = names(old).into_iter().filter(|n| !new_names.contains(n) && !n.starts_with('_') && !(dropping && step_l.contains(&n.to_lowercase()))).collect();
+    if !lost.is_empty() {
+        let mut l = lost;
+        l.dedup();
+        l.truncate(6);
+        return Some(format!(
+            "it removes {} that {path} defines and other code may use: keep every definition the step does not say to remove, with its signature",
+            l.join(", ")
+        ));
+    }
+    static FIXING: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:fix|fixed|bug|correct|corrected|repair|patch|adjust|change|update)\b").unwrap());
+    if FIXING.is_match(step) {
+        let old_lines: Vec<&str> = old.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let new_set: std::collections::HashSet<&str> = new.lines().map(str::trim).collect();
+        let kept = old_lines.iter().filter(|l| new_set.contains(*l)).count();
+        if old_lines.len() >= 20 && kept * 10 < old_lines.len() * 4 {
+            return Some(format!(
+                "it rewrites {path} (keeps {kept} of {} lines) where the step asks for a fix: change only the lines the fix needs and copy every other line as it is",
+                old_lines.len()
+            ));
+        }
+    }
+    None
+}
+
+/// The project's own workspace path written inside its source (`path.join(process.cwd(), "projects/notes-app/data/notes.json")`): run
+/// from its directory, the project finds `projects/notes-app/projects/notes-app/…`. `Some(dir)` when the code does that.
+pub(crate) fn workspace_prefix_in_code(path: &str, text: &str, project_dir: Option<&str>) -> Option<String> {
+    let dir = project_dir.filter(|d| !d.is_empty() && d.contains('/')).or_else(|| path.rsplit_once('/').map(|(d, _)| d).filter(|d| d.contains('/')))?;
+    if !code_file(path) || path.contains("/test") || path.contains(".test.") || path.contains("_test.") {
+        return None;
+    }
+    ["\"", "'", "`"].iter().any(|q| text.contains(&format!("{q}{dir}/")) || text.contains(&format!("{q}./{dir}/"))).then(|| dir.to_string())
+}
+
+/// A program written where data or a report belongs (`stale.txt` holding a Python script that would write it: seen, and then read back
+/// as the file's content).
+pub(crate) fn program_for_data(path: &str, text: &str) -> bool {
+    let data = matches!(path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(), "txt" | "md" | "markdown" | "csv" | "tsv" | "log");
+    let t = text.trim_start();
+    let code_lines = text
+        .lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            l.starts_with("import ") || l.starts_with("from ") && l.contains(" import ") || l.starts_with("def ") || l.starts_with("const ") || l.starts_with("function ")
+        })
+        .count();
+    data && (t.starts_with("#!/") || code_lines >= 2) && !t.starts_with("```") && !t.starts_with('#') || data && t.starts_with("#!/")
+}
+
+/// Source code, whose interface other files use.
+fn code_file(path: &str) -> bool {
+    matches!(
+        path.rsplit('.').next().unwrap_or(""),
+        "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "rs" | "go" | "java" | "kt" | "rb" | "php" | "cs" | "swift" | "c" | "h" | "cpp" | "hpp"
+    )
+}
+
+/// Every definition of a source file, one per line with its number (`12: def get(self, key, default=None):`): its interface, when the
+/// file is too long to show whole.
+pub(crate) fn outline(text: &str) -> String {
+    static DEF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^\s*(?:(?:pub(?:\([a-z]+\))?|export|async|public|private|protected|static|default)\s+)*(?:def|class|fn|function|struct|enum|trait|impl|interface|type|func|const\s+\w+\s*=\s*(?:async\s*)?\()\b").unwrap()
+    });
+    text.lines().enumerate().filter(|(_, l)| DEF.is_match(l)).take(80).map(|(n, l)| format!("{}: {}", n + 1, l.trim_end())).collect::<Vec<_>>().join("\n")
+}
+
+/// A value the model took from the parameter's documentation or made up as a wildcard, not from the task: in none of `grounds` (the
+/// request, the step, earlier results), and either quoted in the parameter's description or a wildcard word. An ISO duration (`-P30D`) is
+/// grounded when its number is ("the last 30 days").
+pub(crate) fn ungrounded_example(value: &str, param_desc: &str, grounds: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    if v.is_empty() || grounds.contains(&v) {
+        return false;
+    }
+    static DURATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^-?p(?:t)?(\d+)[a-z]$").unwrap());
+    if let Some(c) = DURATION.captures(&v) {
+        let n = &c[1];
+        let token = regex::Regex::new(&format!(r"\b{n}\b")).unwrap();
+        return !token.is_match(grounds);
+    }
+    let wildcard = matches!(v.as_str(), "all" | "any" | "*" | "%" | "everything" | "none");
+    wildcard || param_desc.to_lowercase().contains(&v)
+}
+
+/// A parameter that only chooses which fields a result returns (`fields`, `select`, `properties`).
+pub(crate) fn selects_fields(p: &ParamSpec) -> bool {
+    let d = p.description.to_lowercase();
+    matches!(p.name.to_lowercase().as_str(), "fields" | "select" | "properties" | "attributes" | "columns" | "include_fields" | "includefields")
+        && (d.is_empty() || ["include", "return", "result", "response"].iter().any(|w| d.contains(w)))
+        && !d.contains(" set")
+}
+
 fn bind_view(meta: &ToolMetadata, step_text: &str) -> ToolMetadata {
+    // an outside service's parameters are its filters and options (`state`, `limit`, `includeArchived`): each is one the step may ask for
+    if meta.category == "mcp" {
+        return meta.clone();
+    }
     let text = step_text.to_lowercase();
     let mut m = meta.clone();
     m.params.retain(|p| {
@@ -236,7 +400,9 @@ pub(crate) fn strip_redundant_cd(command: &str, cwd: &str) -> Option<String> {
 /// already goes there itself (`cd`, `-C`, a path through it).
 pub(crate) fn directory_named(step: &str, command: &str, workspace: &std::path::Path) -> Option<String> {
     static IN_DIR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\b(?:in|inside|within|under|into|from|cwd|directory|folder|dir)\s+(?:the\s+|a\s+|an\s+)?(?:(?:directory|folder|dir|repo|repository|project)\s+)?[`"']?([A-Za-z0-9_][A-Za-z0-9_./-]*)[`"']?"#).unwrap()
+        // "from cwd projects/app" names the directory after "cwd": the preposition must not take "cwd" itself as the name (seen: a test
+        // run "from cwd projects/csvstats" run from the workspace root, collecting every project's tests)
+        regex::Regex::new(r#"(?i)\b(?:in|inside|within|under|into|from|cwd|directory|folder|dir)\s+(?:cwd\s*[:=]?\s+)?(?:the\s+|a\s+|an\s+)?(?:(?:directory|folder|dir|repo|repository|project)\s+)?[`"']?([A-Za-z0-9_][A-Za-z0-9_./-]*)[`"']?"#).unwrap()
     });
     if command.trim_start().starts_with("cd ") || command.contains(" cd ") || command.contains("&& cd") {
         return None;
@@ -268,6 +434,40 @@ pub(crate) fn invented_numbers(path: &str, content: &str, sources: &[&str]) -> V
         }
     }
     if out.len() >= 2 {
+        out.truncate(5);
+        out
+    } else {
+        vec![]
+    }
+}
+
+/// The numbers of a report written from records that are in none of its inputs and cannot be worked out from two of them (counts,
+/// totals and medians a model typed): at least three, or nothing (a stray number is not evidence of typing).
+pub(crate) fn invented_aggregates(content: &str, sources: &[&str]) -> Vec<String> {
+    static NUM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\b\d+(?:\.\d+)?\b").unwrap());
+    // dates and times are when, not how many: their parts (`…T05:25:14Z`) would ground, or "derive", nearly every count
+    static WHEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?").unwrap()
+    });
+    let src = WHEN.replace_all(&sources.join("\n"), " ").into_owned();
+    // whole numbers of the inputs, not substrings
+    let tokens: std::collections::HashSet<&str> = NUM.find_iter(&src).map(|m| m.as_str()).collect();
+    let known: Vec<f64> = {
+        let mut v: Vec<f64> = tokens.iter().filter_map(|m| m.parse().ok()).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v.dedup();
+        v.truncate(300);
+        v
+    };
+    let mut out: Vec<String> = Vec::new();
+    for m in NUM.find_iter(content) {
+        let n = m.as_str();
+        let digits = n.chars().filter(|c| c.is_ascii_digit()).count();
+        if (digits >= 2 || n.contains('.')) && !tokens.contains(n) && !crate::answer::derived(n, &known) && !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    }
+    if out.len() >= 3 {
         out.truncate(5);
         out
     } else {
@@ -475,7 +675,7 @@ impl Inner {
             .map(|(id, tool, summary, _)| {
                 dfae_core::safety::wrap_untrusted(
                     &format!("{id} {}", tool.as_deref().unwrap_or("reasoning")),
-                    &tokens::truncate_tokens(summary, per_dep_tokens),
+                    &tokens::truncate_tokens(summary, crate::quarantine::records_cap(summary, per_dep_tokens)),
                 )
             })
             .collect::<Vec<_>>()
@@ -514,8 +714,11 @@ impl Inner {
             .params
             .retain(|p| !(CONTENT_PARAMS.contains(&p.name.as_str()) && prebound.get(&p.name).and_then(|v| v.as_str()).is_some_and(|c| !c.trim().is_empty())));
         let meta = &asked;
-        // both hosted models are billed by the token: compact signature (the parameter help rides in the schema), trimmed inputs
-        let sig = meta.signature();
+        // both hosted models are billed by the token: compact signature (the parameter help rides in the schema), trimmed inputs.
+        // An outside service's tool is the exception: what its parameters accept ("User ID, name, email, or \"me\"", "exactly one of")
+        // is only in their descriptions, and a model that is not shown them guesses.
+        let mcp = meta.category == "mcp";
+        let sig = if mcp { meta.signature_detailed() } else { meta.signature() };
         let mut inputs = Self::inputs_text(deps, if paid { 120 } else { 400 });
         // an edit replaces text that exists: a model that is not shown the file invents it (or leaves it empty)
         if meta.name == "fs_edit"
@@ -540,7 +743,10 @@ impl Inner {
         } else {
             step.description.clone()
         };
-        let user = prompts::bind_user(&sig, &step_text, &ents, &Value::Object(prebound.clone()).to_string(), &inputs, &values, problem, rejected);
+        let mut user = prompts::bind_user(&sig, &step_text, &ents, &Value::Object(prebound.clone()).to_string(), &inputs, &values, problem, rejected);
+        if mcp && let Some(notes) = self.mcp_tool_notes(&meta.name) {
+            user.push_str(&format!("HOW TO USE THIS TOOL (the service's usage guide):\n{notes}\n"));
+        }
         // what binds a shell command is told what the shell is, and that it may install (other tools need no such words)
         let system = match meta.name.as_str() {
             "shell" => format!("{}\n{}", prompts::BIND_SYSTEM, self.shell_environment(true)),
@@ -548,6 +754,7 @@ impl Inner {
                 "{}\nold_string is copied exactly from the FILE (indentation included) and long enough to occur once; new_string replaces it.",
                 prompts::BIND_SYSTEM
             ),
+            _ if mcp => format!("{}\n{}", prompts::BIND_SYSTEM, prompts::BIND_MCP),
             _ => prompts::BIND_SYSTEM.to_string(),
         };
         let mut req = self.gen_request(tier, &system, user, "bind");
@@ -560,6 +767,9 @@ impl Inner {
         let has = |names: &[&str]| meta.params.iter().any(|p| names.contains(&p.name.as_str()));
         if has(CONTENT_PARAMS) {
             req.max_tokens = req.max_tokens.max(self.cfg.worker.content_max_tokens);
+        } else if has(COMMAND_PARAMS) && step.description.contains("python3 script") {
+            // a script that computes over saved records (see `planner::compute_with_scripts`): a program, not a command line
+            req.max_tokens = req.max_tokens.max(self.cfg.worker.content_max_tokens.min(4000));
         } else if has(COMMAND_PARAMS) {
             req.max_tokens = req.max_tokens.max(600); // a command line: not a document, and a runaway must be cheap
         } else if paid {
@@ -590,19 +800,31 @@ impl Inner {
                 .filter(|p| p != target)
                 .collect()
         };
-        let project = |p: &str| p.split('/').next().filter(|_| p.contains('/')).unwrap_or("").to_string();
-        let mine = project(target);
+        // files in the same directory or one inside the other are one piece of work (`projects/lru/cache.py` and `projects/lru/tests/…`;
+        // not `projects/intervals/…`, which only shares the first segment)
+        let dir = |p: &str| p.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let mine = dir(target);
+        let related = |p: &str| {
+            let d = dir(p);
+            d == mine || (!d.is_empty() && !mine.is_empty() && (d.starts_with(&format!("{mine}/")) || mine.starts_with(&format!("{d}/"))))
+        };
         let mut shown: Vec<String> = Vec::new();
-        for p in paths.iter().rev().filter(|p| project(p) == mine).take(3) {
+        for p in paths.iter().rev().filter(|p| related(p)).take(3) {
             if let Ok(full) = self.policy.guard().read_path(p)
                 && let Ok(text) = std::fs::read_to_string(full)
                 && !text.is_empty()
             {
-                let cut: String = text.chars().take(per_file).collect();
-                shown.push(dfae_core::safety::wrap_untrusted(
-                    &format!("file {p}"),
-                    &if cut.len() < text.len() { format!("{cut}\n… [file continues]") } else { cut },
-                ));
+                // the interface must be seen whole: a test written against the first 3500 characters of a module called a method
+                // defined after them (seen: `cache.size()`, 7 tests failing with AttributeError)
+                let budget = per_file.max(if code_file(p) { 8000 } else { 0 });
+                let cut: String = text.chars().take(budget).collect();
+                let body = if cut.len() < text.len() {
+                    let outline = outline(&text);
+                    if outline.is_empty() { format!("{cut}\n… [file continues]") } else { format!("{cut}\n… [file continues; every definition in it:]\n{outline}") }
+                } else {
+                    cut
+                };
+                shown.push(dfae_core::safety::wrap_untrusted(&format!("file {p}"), &body));
             }
         }
         // files the step or the request names that already exist (the sample a test counts the words of, the data a script reads): the
@@ -624,11 +846,16 @@ impl Inner {
                 && let Ok(text) = std::fs::read_to_string(full)
                 && !text.is_empty()
             {
-                let cut: String = text.chars().take(1500).collect();
-                shown.push(dfae_core::safety::wrap_untrusted(
-                    &format!("file {p} (exists)"),
-                    &if cut.len() < text.len() { format!("{cut}\n… [file continues]") } else { cut },
-                ));
+                // a source file the step works from (a module to split, code to port) is read whole, or with its every definition
+                let budget = if code_file(p) { 8000 } else { 1500 };
+                let cut: String = text.chars().take(budget).collect();
+                let body = if cut.len() < text.len() {
+                    let o = if code_file(p) { outline(&text) } else { String::new() };
+                    if o.is_empty() { format!("{cut}\n… [file continues]") } else { format!("{cut}\n… [file continues; every definition in it:]\n{o}") }
+                } else {
+                    cut
+                };
+                shown.push(dfae_core::safety::wrap_untrusted(&format!("file {p} (exists)"), &body));
             }
         }
         if shown.is_empty() { String::new() } else { format!("RELATED FILES:\n{}", shown.join("\n")) }
@@ -697,18 +924,26 @@ impl Inner {
         if step.description.split_whitespace().count() < 9 {
             user.push_str(&format!("BACKGROUND (the whole request; other files in it are written by other steps): {}\n", tokens::truncate_tokens(&goal, 300)));
         }
+        // what the whole piece of work must satisfy, so this file fits it (names, behaviour the acceptance checks test)
+        if let Some(b) = ctx.base_ctx.lock().brief.clone() {
+            user.push_str(&format!("BRIEF OF THE WHOLE WORK (this step writes only the FILE TO WRITE): {}\n", tokens::truncate_tokens(&b, 250)));
+        }
         let inputs = Self::inputs_text(deps, if tier == Tier::Planner { 150 } else { 1500 });
         if !inputs.is_empty() {
             user.push_str(&format!("INPUTS:\n{inputs}\n"));
         }
         // a file that exists is being replaced: what it holds may be what the framework needs (a stylesheet's `@import "tailwindcss"`, a
         // config's plugins), and a rewrite from scratch loses it
+        let mut previous: Option<String> = None;
         if let Ok(existing) = self.policy.guard().read_path(path)
             && existing.is_file()
             && let Ok(old) = std::fs::read_to_string(&existing)
             && !old.trim().is_empty()
         {
-            let shown: String = old.chars().take(3000).collect();
+            // the whole file, not its first 3000 characters: what is not shown is rewritten from imagination (seen: a fix that dropped
+            // the `add` method the tests call)
+            let shown: String = old.chars().take(24_000).collect();
+            previous = Some(old.clone());
             user.push_str(&format!(
                 "{}\nThis file already exists and is being replaced: keep what the project's tooling needs from it (imports, directives, configuration, exports the other files use).\n",
                 dfae_core::safety::wrap_untrusted(&format!("CURRENT {path}"), &shown)
@@ -740,6 +975,18 @@ impl Inner {
             Some(format!("it pins nothing for {}: give each dependency a known major version (\"^15.5.0\"), never latest or *", unpinned.join(", ")))
         } else if !missing.is_empty() {
             Some(format!("it does not mention {}, which the step names: the file is about that", missing.join(", ")))
+        } else if let Some(lost) = previous.as_deref().and_then(|old| lost_in_rewrite(path, old, &text, &step.description)) {
+            Some(lost)
+        } else if let Some(dir) = workspace_prefix_in_code(path, &text, project.as_ref().map(|p| p.dir.as_str())) {
+            Some(format!(
+                "it refers to its own files as `{dir}/…`, the agent's workspace path: the project runs in {dir}, so its paths are relative to that \
+                 (`data/notes.json`, not `{dir}/data/notes.json`)"
+            ))
+        } else if program_for_data(path, &text) {
+            Some(format!(
+                "it is a program, but {path} is a data or report file: write what the file holds (its lines, its table), not code that would \
+                 produce it; if its values have to be computed, they are computed by a shell step that runs a script, not here"
+            ))
         } else {
             crate::syntax::problem(&self.policy.workspace().join(path), &text).await
         };
@@ -809,6 +1056,13 @@ impl Inner {
         }
         // ---- arguments: the planner's, then rules, then entities --------------------
         let mut args = object(&step.args);
+        // an outside service's arguments the planner wrote in its sentence (`state="In Review" limit=250`): the planner read the tool's
+        // documentation and chose them; the worker guessing again picks another filter (seen: `triagedAt` for "completed since")
+        if meta.category == "mcp" && args.is_empty() && feedback.is_none() {
+            for (k, v) in named_values(&step.description, &meta) {
+                args.insert(k, v);
+            }
+        }
         if feedback.is_some() {
             for k in ["content", "new_string", "text", "body"] {
                 args.remove(k);
@@ -937,7 +1191,16 @@ impl Inner {
             let goal = ctx.rec.lock().await.goal.clone();
             let mut sources: Vec<&str> = deps.iter().flat_map(|(_, _, summary, full)| [summary.as_str(), full.as_str()]).collect();
             sources.extend([goal.as_str(), step.description.as_str()]);
-            let invented = invented_numbers(path, &text, &sources);
+            let mut invented = invented_numbers(path, &text, &sources);
+            // a report written from a list of records (an outside service's issues, a page of results): its counts, totals and
+            // medians are computed, and a model typing them gets them wrong or leaves them out (seen: "median: N/A")
+            let from_records = deps.iter().any(|(_, _, summary, _)| crate::quarantine::record_count(&summary.lines().map(String::from).collect::<Vec<_>>()) > 0);
+            if invented.is_empty() && from_records {
+                let now = crate::pipeline::now_line(self.cfg.routines.timezone.as_deref());
+                let mut with_now = sources.clone();
+                with_now.push(now.as_str());
+                invented = invented_aggregates(&text, &with_now);
+            }
             if !invented.is_empty() {
                 return Err(fail(
                     ErrorKind::Other,
@@ -951,7 +1214,11 @@ impl Inner {
             args.insert("content".into(), Value::String(text));
             how.push(if self.step_tier_for_content(step) == Tier::Planner { "planner" } else { "worker" });
         }
-        if valid(&args).is_ok() {
+        // An outside service's tool whose parameters are all optional validates with none: `list_issues({})` for "the issues assigned
+        // to me that are not done" lists every issue (seen: the assignee, the state and the limit the step named were all dropped, and
+        // `list_comments({})` failed with "provide exactly one of issueId, …"). Its arguments are the worker's to choose, from the step.
+        let choose = meta.category == "mcp" && !planned && feedback.is_none() && !meta.params.is_empty() && self.models.has(Tier::Worker);
+        if valid(&args).is_ok() && !choose {
             if how.is_empty() {
                 how.push(if planned { "plan" } else { "rules" });
             }
@@ -969,6 +1236,10 @@ impl Inner {
                 if self.models.has(Tier::Planner) {
                     ladder.push(Tier::Planner);
                 }
+            }
+            // arguments that are already valid are only being chosen better: one ask, and what there was stands if it fails
+            if choose && valid(&args).is_ok() {
+                ladder.truncate(1);
             }
             if ladder.is_empty() {
                 return Err(fail(
@@ -1026,6 +1297,10 @@ impl Inner {
                 }
                 rejected = true;
             }
+            if !satisfied && choose && valid(&args).is_ok() {
+                how.push("rules");
+                satisfied = true;
+            }
             if !satisfied {
                 return Err(fail(
                     ErrorKind::InvalidArgs,
@@ -1067,6 +1342,33 @@ impl Inner {
             if implies_background(&step.description, command) {
                 args.insert("background".into(), Value::Bool(true));
                 how.push("rules");
+            }
+        }
+        // A filter value nobody asked for: the example the parameter's own documentation gives (`updatedAt: "-P1D"`, copied from "e.g.,
+        // -P1D") or a wildcard (`team: "all"`). Either one silently narrows or breaks the result (seen: "the issues of the workspace" fetched
+        // as those updated in the last day). A value the step, the request or an earlier result holds is kept.
+        if meta.category == "mcp" && !planned {
+            let goal = ctx.rec.lock().await.goal.clone();
+            let grounds = format!("{goal}\n{}\n{}", step.description, deps.iter().map(|d| d.2.as_str()).collect::<Vec<_>>().join("\n")).to_lowercase();
+            for p in meta.params.iter().filter(|p| !p.required) {
+                if let Some(v) = args.get(&p.name).and_then(|v| v.as_str()).map(str::to_string)
+                    && ungrounded_example(&v, &p.description, &grounds)
+                {
+                    args.remove(&p.name);
+                    how.push("rules");
+                }
+            }
+        }
+        // A parameter that chooses the fields of an outside service's result narrows what every later step can read (seen: `fields:
+        // ["id","title","url"]` for "my issues that are not done", and nobody could tell which were done). Results are compacted for the
+        // models anyway: unless the user's request is about fields, such a parameter is left out.
+        if meta.category == "mcp" {
+            let goal = ctx.rec.lock().await.goal.to_lowercase();
+            for p in meta.params.iter().filter(|p| !p.required && selects_fields(p)) {
+                if args.contains_key(&p.name) && !goal.contains("field") && !goal.contains("column") {
+                    args.remove(&p.name);
+                    how.push("rules");
+                }
             }
         }
         audit_extraction(&ctx.id, &step.id, &tool, &args, &entities);
@@ -1149,6 +1451,129 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_typed_into_a_report_from_records_are_caught() {
+        let src = "issues: 50 records\nissues: {\"id\":\"DEC-1\",\"status\":\"Done\"}";
+        assert_eq!(invented_aggregates("| Shayan | 25 | 1 |\n| Keyhan | 14 | 3 |\n| Total | 43 | 4 |", &[src]), vec!["25", "14", "43"]);
+        assert!(invented_aggregates("50 issues were read; see DEC-1", &[src]).is_empty());
+        let stamps = "issues: 2 records\n{\"createdAt\":\"2026-11-14T05:25:43.506Z\"}";
+        assert_eq!(invented_aggregates("| a | 25 | 14 | 43 |", &[stamps]), vec!["25", "14", "43"], "a timestamp's digits are not the counts");
+    }
+
+    #[test]
+    fn a_project_does_not_name_its_files_by_the_agents_workspace_path() {
+        let route = "const dataFile = path.join(process.cwd(), \"projects/notes-app/data/notes.json\");";
+        assert_eq!(workspace_prefix_in_code("projects/notes-app/src/app/api/notes/route.ts", route, Some("projects/notes-app")).as_deref(), Some("projects/notes-app"));
+        let ok = "const dataFile = path.join(process.cwd(), \"data/notes.json\");";
+        assert_eq!(workspace_prefix_in_code("projects/notes-app/src/app/api/notes/route.ts", ok, Some("projects/notes-app")), None);
+        assert_eq!(workspace_prefix_in_code("projects/notes-app/README.md", route, Some("projects/notes-app")), None, "documents may say where it is");
+    }
+
+    #[test]
+    fn running_the_tests_is_not_doing_the_work() {
+        assert!(check_only("cd projects/csvstats && (pytest -q 2>&1 || python3 -m pytest -q 2>&1); echo EXIT:$?"));
+        assert!(check_only("run the existing test suite for projects/csvstats and capture the results"));
+        assert!(check_only("npm run build"));
+        assert!(!check_only("python3 - <<'EOF'\nopen('a.py','w').write(x)\nEOF"), "a script that writes");
+        assert!(!check_only("npm install && npm test"), "an install changes things");
+        assert!(!check_only("sed -i 's/a/b/' x.py && pytest"));
+        assert!(!check_only("git commit -m tests"));
+    }
+
+    #[test]
+    fn a_directory_after_cwd_is_where_a_command_runs() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("projects/csvstats")).unwrap();
+        assert_eq!(directory_named("run `python3 -m pytest -v` from cwd projects/csvstats and capture the test results", "python3 -m pytest -v", ws.path()).as_deref(), Some("projects/csvstats"));
+        assert_eq!(directory_named("run the tests in projects/csvstats", "python3 -m pytest", ws.path()).as_deref(), Some("projects/csvstats"));
+    }
+
+    #[test]
+    fn a_documentation_example_is_not_a_filter_the_step_asked_for() {
+        let g = "list up to 250 issues across the linear workspace, including archived issues";
+        assert!(ungrounded_example("-P1D", "Updated after: ISO-8601 date/duration (e.g., -P1D)", g));
+        assert!(ungrounded_example("all", "Team name or ID", g));
+        assert!(!ungrounded_example("-P30D", "Completed after: ISO-8601 date/duration (e.g., -P1D)", "issues completed in the last 30 days"));
+        assert!(!ungrounded_example("me", "User ID, name, email, or \"me\"", "issues assigned to me that are not done"));
+        assert!(!ungrounded_example("Decillion", "Team name or ID", "issues of the decillion team"));
+        assert!(!ungrounded_example("In Review", "State type, name, or ID", "the issues in review"));
+    }
+
+    #[test]
+    fn arguments_the_planner_wrote_in_its_sentence_are_read() {
+        let p = |n: &str, t: ParamType| ParamSpec::new(n, t, false, "");
+        let meta = ToolMetadata {
+            name: "mcp__linear__list_issues".into(),
+            description: String::new(),
+            category: "mcp".into(),
+            risk: Risk::Low,
+            requires_approval: false,
+            side_effects: false,
+            reversible: true,
+            cost_class: "medium".into(),
+            params: vec![p("team", ParamType::String), p("state", ParamType::String), p("limit", ParamType::Number), p("includeArchived", ParamType::Boolean)],
+            keywords: vec![],
+            direct_patterns: vec![],
+            cacheable: true,
+            contract: vec![],
+        };
+        let got = named_values("List the issues with list_issues team=\"Decillion\" state='In Review' limit=250 includeArchived=true; note: done.", &meta);
+        assert_eq!(
+            got,
+            vec![
+                ("team".to_string(), json!("Decillion")),
+                ("state".to_string(), json!("In Review")),
+                ("limit".to_string(), json!(250.0)),
+                ("includeArchived".to_string(), json!(true))
+            ]
+        );
+        assert!(named_values("issues completed since 2026-10-29", &meta).is_empty());
+    }
+
+    #[test]
+    fn a_run_that_is_for_seeing_what_fails_is_recognised() {
+        assert!(diagnostic("Run the project's existing tests with `python3 -m pytest` from projects/inventory, without changing tests, and capture the failure output."));
+        assert!(diagnostic("run the build to see the errors"));
+        assert!(!diagnostic("Run the tests and fix any failures until they all pass"));
+        assert!(!diagnostic("run the complete test suite and report the result"));
+    }
+
+    #[test]
+    fn a_rewrite_that_drops_what_it_should_keep_is_caught() {
+        let old = "class Inventory:\n    def __init__(self):\n        self.items = {}\n\n    def add(self, sku, price, stock):\n        self.items[sku] = stock\n\n    def available(self, sku):\n        return self.items[sku]\n\n    def reserve(self, sku, qty):\n        pass\n";
+        let dropped = "class Inventory:\n    def __init__(self):\n        self._items = {}\n\n    def add_item(self, name, price, stock):\n        pass\n\n    def available(self, sku):\n        return 0\n\n    def reserve(self, sku, qty):\n        pass\n";
+        assert!(lost_in_rewrite("inventory.py", old, dropped, "fix the bugs in inventory.py").unwrap().contains("removes add"));
+        let fixed = old.replace("self.items[sku] = stock", "self.items[sku] = self.items.get(sku, 0) + stock");
+        assert_eq!(lost_in_rewrite("inventory.py", old, &fixed, "fix the bugs in inventory.py"), None);
+        assert_eq!(lost_in_rewrite("inventory.py", old, dropped, "rename add to add_item"), None, "a rename the step asks for");
+        assert_eq!(lost_in_rewrite("notes.md", old, "", "fix"), None, "only source files");
+    }
+
+    #[test]
+    fn a_program_written_into_a_report_is_recognised() {
+        assert!(program_for_data("reports/stale.txt", "#!/usr/bin/env python3\nimport json\nprint(1)\n"));
+        assert!(program_for_data("out.csv", "import csv\nfrom pathlib import Path\nrows = []\n"));
+        assert!(!program_for_data("reports/stale.txt", "DEC-52\nDEC-58\n"));
+        assert!(!program_for_data("README.md", "# Tool\n\nRun it:\n\n```\nimport x\nfrom y import z\n```\n"), "a document that shows code is a document");
+        assert!(!program_for_data("app.py", "import json\nimport os\n"));
+    }
+
+    #[test]
+    fn a_long_module_shows_its_whole_interface() {
+        let src = "import threading\n\nclass LRUCache:\n    def __init__(self, capacity):\n        pass\n    def get(self, key):\n        pass\n\n    def size(self) -> int:\n        return 0\n\nasync def warm(cache):\n    pass\n";
+        let o = outline(src);
+        assert_eq!(o, "3: class LRUCache:\n4:     def __init__(self, capacity):\n6:     def get(self, key):\n9:     def size(self) -> int:\n12: async def warm(cache):");
+        assert!(outline("export function merge(a, b) {}\nconst x = 1;\npub fn run() {}").contains("export function merge") );
+    }
+
+    #[test]
+    fn a_parameter_that_chooses_result_fields_is_recognised() {
+        let p = |n: &str, d: &str| ParamSpec::new(n, ParamType::String, false, d);
+        assert!(selects_fields(&p("fields", "Fields to include in each result. `id` is always included. (JSON array)")));
+        assert!(!selects_fields(&p("fields", "Custom field values to set on the issue: a map of name to value")), "fields to set are data");
+        assert!(!selects_fields(&p("state", "State type, name, or ID")));
+    }
     use serde_json::json;
 
     fn m(v: Value) -> Map<String, Value> {

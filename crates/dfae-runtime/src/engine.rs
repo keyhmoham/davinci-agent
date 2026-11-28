@@ -55,6 +55,16 @@ pub(crate) struct TaskCtx {
     pub mcp: Mutex<HashSet<String>>,
     /// Tools of those servers that this task does not see: a big server shows the planner the few that fit the request, not all of them.
     pub mcp_hidden: Mutex<HashSet<String>>,
+    /// MCP tools whose last call in this task failed with an error the service gave (what then works is a lesson for its guide).
+    pub mcp_failed: Mutex<HashSet<String>>,
+    /// Failures of a tool that did not depend on its arguments, by tool and error (see `note_tool_failure`).
+    pub tool_failures: Mutex<HashMap<String, u32>>,
+    /// Tools withdrawn from this task, and why: they failed the same way whatever they were asked.
+    pub withdrawn: Mutex<Vec<(String, String)>>,
+    /// Seconds spent waiting for a person (a sign-in, an approval): the time budget is the agent's, not theirs.
+    pub waited_secs: AtomicU64,
+    /// The paths the request names that existed when the task began: inputs, not deliverables (`move a.txt to out/` names a.txt).
+    pub named_before: Mutex<Vec<String>>,
     /// A conversational reply said the request needs a task (a lookup, a command): the pipeline then runs it as one.
     pub reroute: std::sync::atomic::AtomicBool,
     /// Steps the step agent has already tried to fix (one loop per step).
@@ -91,6 +101,11 @@ impl TaskCtx {
             checkpoints: Mutex::new(Vec::new()),
             mcp: Mutex::new(HashSet::new()),
             mcp_hidden: Mutex::new(HashSet::new()),
+            mcp_failed: Mutex::new(HashSet::new()),
+            tool_failures: Mutex::new(HashMap::new()),
+            withdrawn: Mutex::new(Vec::new()),
+            waited_secs: AtomicU64::new(0),
+            named_before: Mutex::new(Vec::new()),
             reroute: std::sync::atomic::AtomicBool::new(false),
             fixed: Mutex::new(HashSet::new()),
             fix_notes: Mutex::new(HashMap::new()),
@@ -103,6 +118,9 @@ impl TaskCtx {
     }
 
     pub fn in_scope(&self, tool: &str) -> bool {
+        if self.withdrawn.lock().iter().any(|(t, _)| t == tool) {
+            return false;
+        }
         // an MCP server's tools belong to the tasks it was attached to
         if let Some(server) = dfae_mcp::server_of(tool)
             && (!self.mcp.lock().contains(server) || self.mcp_hidden.lock().contains(tool))
@@ -126,6 +144,8 @@ pub(crate) struct ContextBase {
     /// A verified plan for a request like this one in meaning but not in shape (so it cannot replay): shown to the planner as a worked
     /// example to adapt (cf. agentic plan caching).
     pub template: Option<String>,
+    /// The request restated as a brief (see `brief`), when the request was worth one.
+    pub brief: Option<String>,
 }
 
 pub(crate) struct Inner {
@@ -147,6 +167,8 @@ pub(crate) struct Inner {
     pub shadow: [std::sync::atomic::AtomicU64; 3],
     /// MCP servers: set once at startup, when any are configured or discoverable.
     pub mcp: std::sync::OnceLock<Arc<dfae_mcp::McpHub>>,
+    /// Usage guides of MCP servers, written on demand (see `mcp_skill`).
+    pub mcp_skills: crate::mcp_skill::SkillBook,
     /// A span model for personal data (a GLiNER service with a PII model, `DFAE_PII_NER_URL`): names and street addresses, which no
     /// rule catches, are taken out of what is kept for later.
     pub pii_ner: std::sync::OnceLock<Arc<dyn EntityExtractor>>,
@@ -221,6 +243,7 @@ impl Engine {
                 prefix_policy: Mutex::new(prefix_policy),
                 shadow: Default::default(),
                 mcp: std::sync::OnceLock::new(),
+                mcp_skills: Default::default(),
                 pii_ner: std::sync::OnceLock::new(),
                 runtimes: tokio::sync::OnceCell::new(),
                 routines: Default::default(),
@@ -239,6 +262,14 @@ impl Engine {
 
     pub fn set_mcp(&self, hub: Arc<dfae_mcp::McpHub>) {
         let _ = self.inner.mcp.set(hub);
+    }
+
+    /// The usage guide of an MCP server, if one has been written (with how the planner reads it).
+    pub fn mcp_skill(&self, server: &str) -> Option<serde_json::Value> {
+        let s = self.inner.known_skill(server)?;
+        let mut v = serde_json::to_value(&*s).ok()?;
+        v["as_the_planner_reads_it"] = serde_json::Value::String(s.for_planner(&[]));
+        Some(v)
     }
 
     pub fn mcp(&self) -> Option<Arc<dfae_mcp::McpHub>> {
@@ -708,7 +739,7 @@ impl Inner {
     /// times, would otherwise hold a task far past it — seen: 900 s in `Recovering` with every step done).
     pub(crate) async fn time_left(&self, ctx: &Arc<TaskCtx>) -> std::time::Duration {
         let r = ctx.rec.lock().await;
-        let elapsed = (Utc::now() - r.created_at).num_seconds().max(0) as u64;
+        let elapsed = ((Utc::now() - r.created_at).num_seconds().max(0) as u64).saturating_sub(ctx.waited_secs.load(Ordering::Relaxed));
         std::time::Duration::from_secs(r.budget.max_seconds.saturating_sub(elapsed).max(5))
     }
 
@@ -819,7 +850,7 @@ impl Inner {
 
     pub(crate) async fn check_deadline(&self, ctx: &Arc<TaskCtx>) -> Result<(), String> {
         let r = ctx.rec.lock().await;
-        let elapsed = (Utc::now() - r.created_at).num_seconds().max(0) as u64;
+        let elapsed = ((Utc::now() - r.created_at).num_seconds().max(0) as u64).saturating_sub(ctx.waited_secs.load(Ordering::Relaxed));
         if elapsed > r.budget.max_seconds {
             return Err(format!("time budget exceeded ({}s)", r.budget.max_seconds));
         }

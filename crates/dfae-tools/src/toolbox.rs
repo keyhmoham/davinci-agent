@@ -36,17 +36,20 @@ pub fn shell_env(policy: &PolicyEngine) -> Vec<(String, String)> {
     ensure(&t);
     let p = |rel: &str| t.join(rel).to_string_lossy().into_owned();
     let arch = format!("{}-linux-gnu", std::env::consts::ARCH);
+    // What the agent installed on purpose (pip, npm -g, cargo, go install, a downloaded binary) comes first; what `dfae-apt` unpacked
+    // comes after the system's own programs: it fills what the image lacks and never replaces what it has (seen: a package that depends
+    // on Debian's `nodejs` unpacked a Node 18 whose `node` shadowed the image's Node 26 and crashed every later npm command).
     let path = [
         p("bin"),
         p("py/bin"),
         p("npm/bin"),
         p("cargo/bin"),
-        p("root/usr/bin"),
-        p("root/usr/sbin"),
-        p("root/bin"),
         "/usr/local/bin".into(),
         "/usr/bin".into(),
         "/bin".into(),
+        p("root/usr/bin"),
+        p("root/usr/sbin"),
+        p("root/bin"),
     ]
     .join(":");
     let libs = [p(&format!("root/usr/lib/{arch}")), p(&format!("root/lib/{arch}")), p("root/usr/lib")].join(":");
@@ -93,6 +96,15 @@ pub fn shell_env(policy: &PolicyEngine) -> Vec<(String, String)> {
         ("GIT_CONFIG_KEY_0", "init.defaultBranch".into()),
         ("GIT_CONFIG_VALUE_0", "main".into()),
         ("MAKEFLAGS", format!("-j{cpus}")),
+        // what `dfae-apt` unpacks under root/ is found by everything that looks for system packages, not only by the loader: GObject
+        // introspection (seen: GTK 4 installed, `gi.require_version('Gtk', '4.0')` failing for want of its typelib), Debian's Python
+        // packages, pkg-config, data files (schemas, icons), and a C compiler's headers and libraries
+        ("GI_TYPELIB_PATH", [p(&format!("root/usr/lib/{arch}/girepository-1.0")), p("root/usr/lib/girepository-1.0")].join(":")),
+        ("PYTHONPATH", p("root/usr/lib/python3/dist-packages")),
+        ("PKG_CONFIG_PATH", [p(&format!("root/usr/lib/{arch}/pkgconfig")), p("root/usr/share/pkgconfig"), p("root/usr/lib/pkgconfig")].join(":")),
+        ("XDG_DATA_DIRS", format!("{}:/usr/local/share:/usr/share", p("root/usr/share"))),
+        ("CPATH", [p("root/usr/include"), p(&format!("root/usr/include/{arch}"))].join(":")),
+        ("LIBRARY_PATH", [p(&format!("root/usr/lib/{arch}")), p("root/usr/lib")].join(":")),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -121,6 +133,11 @@ mod tests {
         assert_eq!(env["PYTHONUSERBASE"], tools.join("py").to_string_lossy());
         assert_eq!(env["PIP_BREAK_SYSTEM_PACKAGES"], "1");
         assert_eq!(env["DEBIAN_FRONTEND"], "noninteractive");
+        // the system's programs before what dfae-apt unpacked; introspection and Debian's Python packages are found there
+        let path: Vec<&str> = env["PATH"].split(':').collect();
+        let at = |x: &str| path.iter().position(|p| *p == x).unwrap();
+        assert!(at("/usr/local/bin") < at(&tools.join("root/usr/bin").to_string_lossy()), "{path:?}");
+        assert!(env["GI_TYPELIB_PATH"].contains("girepository-1.0") && env["PYTHONPATH"].ends_with("root/usr/lib/python3/dist-packages"));
         assert!(!env.contains_key("PLANNER_API_KEY") && !env.contains_key("GLAMA_API_KEY"), "the engine's keys do not reach commands");
     }
 }

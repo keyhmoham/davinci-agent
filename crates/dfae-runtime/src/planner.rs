@@ -419,7 +419,7 @@ fn norm_path(p: &str) -> String {
     p.trim().trim_start_matches("./").trim_end_matches('/').to_string()
 }
 
-fn path_tokens(text: &str) -> Vec<String> {
+pub(crate) fn path_tokens(text: &str) -> Vec<String> {
     PATHLIKE.find_iter(text).map(|m| norm_path(m.as_str())).filter(|p| !p.is_empty() && !p.starts_with("http")).collect()
 }
 
@@ -574,6 +574,110 @@ pub fn split_multi_file_steps(steps: &mut Vec<Step>, workspace: &std::path::Path
     notes
 }
 
+/// Numbers worked out over many records: what a step that computes them says.
+static COMPUTES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:count|counts|counting|total|totals|sum|sums|median|medians|average|averages|mean|percent|percentage|ratio|rank|ranked|ranking|sort|sorted|group(?:ed)? by|top \d+|how many|number of|days? (?:from|between|since|in|ago|old)|age in days|oldest|newest|most|fewest|least|statistics|growth|cagr)\b",
+    )
+    .unwrap()
+});
+
+/// A step that computes numbers from what an outside service or the web returned is done by a script over the step's whole saved output,
+/// whatever the plan says: a model that types a count or a median from a summary of 51 records gets it wrong (seen: 25 for 26, a median
+/// of 5.833 for 5.43), and the planner, told so, still wrote such steps. An `fs_write` of such a report becomes a shell step that runs the
+/// script and writes the file; a reasoning step that states such numbers gets a script step before it, and words what the script printed.
+/// `output_file(id)`: where a step's whole output is saved. Notes say what was changed.
+pub fn compute_with_scripts(steps: &mut Vec<Step>, registry: &ToolRegistry, allowed: &[String], output_file: &dyn Fn(&str) -> String) -> Vec<String> {
+    if !allowed.iter().any(|a| a == "shell") {
+        return vec![];
+    }
+    let data: HashSet<String> = steps
+        .iter()
+        .filter(|s| {
+            s.tool.as_deref().and_then(|t| registry.meta(t)).is_some_and(|m| matches!(m.category.as_str(), "mcp" | "web")) || s.tool.as_deref() == Some("http_get")
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    if data.is_empty() {
+        return vec![];
+    }
+    // the data steps a step depends on, directly or through others
+    let sources = |steps: &[Step], i: usize| -> Vec<String> {
+        let mut stack = steps[i].depends_on.clone();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if data.contains(&id) {
+                out.push(id.clone());
+            }
+            if let Some(s) = steps.iter().find(|s| s.id == id) {
+                stack.extend(s.depends_on.iter().cloned());
+            }
+        }
+        out.sort();
+        out
+    };
+    let mut notes = Vec::new();
+    let mut i = 0;
+    while i < steps.len() {
+        let s = &steps[i];
+        let report = s.tool.as_deref() == Some("fs_write");
+        let reasoning = s.tool.is_none() && s.kind == StepKind::Reasoning;
+        let path = s.args.get("path").and_then(|p| p.as_str()).map(String::from).or_else(|| path_tokens(&s.description).into_iter().next());
+        let code_target = path.as_deref().is_some_and(|p| {
+            matches!(p.rsplit('.').next().unwrap_or(""), "py" | "js" | "ts" | "rs" | "go" | "java" | "rb" | "sh" | "mjs" | "tsx" | "jsx")
+        });
+        let src = sources(steps, i);
+        if !(report || reasoning) || code_target || src.is_empty() || !COMPUTES.is_match(&s.description) || s.description.to_lowercase().contains("script") {
+            i += 1;
+            continue;
+        }
+        let files = src.iter().map(|id| format!("{id}: {}", output_file(id))).collect::<Vec<_>>().join(", ");
+        let how = format!(
+            "with ONE python3 script run as `python3 - <<'EOF' … EOF` that reads the whole saved outputs ({files}; JSON, or .txt when not JSON) and \
+             computes every number exactly from the records (none typed in; dates parsed, the current date from the system clock), showing \
+             them for reading (2 decimals at most, no fractions)"
+        );
+        if report {
+            let target = path.clone().unwrap_or_default();
+            let s = &mut steps[i];
+            s.tool = Some("shell".into());
+            s.kind = StepKind::Tool;
+            // the script's output is the evidence that the file was written: it says so, then shows it
+            s.description = format!("{} — do it {how}, writes {target} and prints `wrote {target}` followed by what it wrote", s.description.trim_end_matches('.'));
+            s.args = serde_json::json!({});
+            s.brief = true;
+            for d in &src {
+                if !s.depends_on.contains(d) {
+                    s.depends_on.push(d.clone());
+                }
+            }
+            notes.push(format!("{} computes from fetched data: a script writes {target}", s.id));
+            i += 1;
+        } else {
+            let id = format!("{}_calc", s.id);
+            let mut calc = Step::tool(&id, "shell", &format!("Compute what this needs: {} — {how}, and prints the results", s.description.trim_end_matches('.')), serde_json::json!({}));
+            calc.depends_on = s.depends_on.clone();
+            for d in &src {
+                if !calc.depends_on.contains(d) {
+                    calc.depends_on.push(d.clone());
+                }
+            }
+            calc.brief = true;
+            let s = &mut steps[i];
+            s.depends_on.push(id.clone());
+            s.description = format!("{} — use the numbers {id} printed, as printed", s.description.trim_end_matches('.'));
+            notes.push(format!("{} states numbers from fetched data: {id} computes them with a script first", s.id));
+            steps.insert(i, calc);
+            i += 2;
+        }
+    }
+    notes
+}
+
 /// Drop dependencies on steps that do not exist (a model's slip, e.g. `after: ["r1_2"]` with no such step).
 /// Data still flows only through `{{id}}` templates, which are checked when the step runs.
 pub fn prune_unknown_deps(steps: &mut [Step]) -> Vec<String> {
@@ -595,14 +699,32 @@ pub fn prune_unknown_deps(steps: &mut [Step]) -> Vec<String> {
 /// `allowed` is what the planner was offered; the problem names the tools it should have used.
 pub fn missing_effect(steps: &[Step], registry: &ToolRegistry, allowed: &[String]) -> Option<String> {
     let effect: Vec<&String> = allowed.iter().filter(|n| registry.meta(n).map(|m| m.side_effects).unwrap_or(false)).collect();
-    if effect.is_empty() || steps.iter().any(|s| s.kind == StepKind::Agent || s.tool.as_ref().map(|t| effect.contains(&t)).unwrap_or(false)) {
+    // a shell step that only runs the tests, a build or a look around changes nothing
+    let does = |s: &Step| {
+        s.kind == StepKind::Agent
+            || s.tool.as_ref().is_some_and(|t| {
+                effect.contains(&t)
+                    && !(t == "shell" && {
+                        let cmd = s.args.get("command").and_then(|c| c.as_str()).unwrap_or("");
+                        crate::implement::check_only(if cmd.is_empty() { &s.description } else { cmd })
+                    })
+            })
+    };
+    if effect.is_empty() || steps.iter().any(does) {
         return None;
     }
+    // a thinking step that says it makes the change is the usual slip: it writes text, never files
+    let pretend = steps.iter().find(|s| s.kind == StepKind::Reasoning && s.tool.is_none() && CHANGES_FILES.is_match(&s.description) && !path_tokens(&s.description).is_empty());
+    let named = pretend.map(|s| format!("step {} (\"{}\") has no tool, and a step without a tool only writes text: ", s.id, s.description.chars().take(60).collect::<String>())).unwrap_or_default();
     Some(format!(
-        "the request asks to change something but no step does it; add a step using {}",
+        "the request asks to change something but no step does it; {named}add a step using {} (one fs_write or fs_edit per file, or a shell step that runs a script)",
         effect.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" or ")
     ))
 }
+
+static CHANGES_FILES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:refactor|rewrite|write|create|add|edit|modify|move|rename|split|extract|implement|fix|update|replace|generate)\b").unwrap()
+});
 
 fn substitute_ids(v: &Value, rename: &dyn Fn(&str) -> String) -> Value {
     match v {
@@ -720,6 +842,32 @@ mod tests {
         let mut r = ToolRegistry::new();
         register_native(&mut r, policy, Arc::new(InMemoryStore::new()));
         r
+    }
+
+    #[test]
+    fn numbers_from_fetched_data_are_computed_by_a_script() {
+        let r = registry();
+        let allowed: Vec<String> = vec!["http_get".into(), "fs_write".into(), "shell".into()];
+        let file = |id: &str| format!(".dfae/out/t1/{id}.json");
+        let fetch = Step::tool("s1", "http_get", "download the issue list", json!({"url": "https://x.example/issues"}));
+        let mut report = Step::tool("s2", "fs_write", "write reports/stats.md with the count of issues per assignee and the median days to completion", json!({}));
+        report.depends_on = vec!["s1".into()];
+        let mut answer = Step::reasoning("s3", "say which assignee has the most issues and how many");
+        answer.depends_on = vec!["s2".into()];
+        let mut plain = Step::reasoning("s4", "summarise the issue titles in one sentence");
+        plain.depends_on = vec!["s1".into()];
+        let mut steps = vec![fetch, report, answer, plain];
+        let notes = compute_with_scripts(&mut steps, &r, &allowed, &file);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["s1", "s2", "s3_calc", "s3", "s4"]);
+        assert_eq!(steps[1].tool.as_deref(), Some("shell"));
+        assert!(steps[1].description.contains(".dfae/out/t1/s1.json") && steps[1].description.contains("writes reports/stats.md"), "{}", steps[1].description);
+        assert!(steps[2].depends_on.contains(&"s1".to_string()) && steps[3].depends_on.contains(&"s3_calc".to_string()));
+        assert!(steps[4].tool.is_none() && !steps[4].description.contains("script"), "a step that computes nothing stays as it is");
+        // without the shell, nothing changes
+        let mut again = vec![Step::tool("s1", "http_get", "download", json!({}))];
+        assert!(compute_with_scripts(&mut again, &r, &["http_get".to_string()], &file).is_empty());
     }
 
     fn allowed(r: &ToolRegistry) -> Vec<String> {

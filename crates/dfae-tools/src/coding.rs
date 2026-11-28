@@ -981,10 +981,20 @@ pub(crate) async fn refuse_taken_port(port: u16) -> Result<(), ToolError> {
     ))
 }
 
-/// What to do about the port a new server names (coding plan X9). Free: start it as it is. Held by one of our own background jobs for the
+/// What to do about the port a new server names (coding plan X9). The agent's other servers for the same directory are stopped first (a
+/// new version replaces the old, on whatever port). Free: start it as it is. Held by one of our own background jobs for the
 /// same directory: that is the previous version of this server, which is stopped (a redeploy). Held by anything else: the first free
 /// port of 8000–8010 is used instead, `Ok(Some(new))`, so the command is rewritten rather than the step failed.
 pub(crate) async fn choose_port(port: u16, cwd: &Path) -> Result<Option<u16>, ToolError> {
+    // a new server for a directory replaces the agent's earlier ones for it, on whatever port they are: a repair that restarts its server
+    // on another port left the old one running stale code (seen: three servers of one app — `next start`, `next dev`, `next start` — the
+    // dev server failing on files the later build replaced, and the checks asking it). Servers of other directories (a backend beside a
+    // frontend) are not touched.
+    let older: Vec<Arc<Job>> =
+        JOBS.lock().values().filter(|j| j.port.is_some_and(|p| p != port) && j.exit.lock().is_none() && same_dir(&j.cwd, cwd)).cloned().collect();
+    for j in &older {
+        j.kill.notify_one();
+    }
     if !listening(port).await {
         return Ok(None);
     }
@@ -1258,6 +1268,23 @@ mod job_tests {
         assert!(await_listening(id, port, Duration::from_secs(15)).await.is_ok());
         assert_eq!(choose_port(port, dir.path()).await.unwrap(), None, "redeploy on the same port");
         assert!(job(&json!({"job_id": id})).unwrap().1.exit.lock().is_some(), "the old server was stopped");
+        // ... and one on another port too: one server per directory
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let old_port = l.local_addr().unwrap().port();
+        drop(l);
+        let old = spawn_job(&test_policy(), &format!("python3 -m http.server {old_port} --bind 127.0.0.1"), dir.path()).unwrap();
+        assert!(await_listening(old, old_port, Duration::from_secs(15)).await.is_ok());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let new_port = l.local_addr().unwrap().port();
+        drop(l);
+        assert_eq!(choose_port(new_port, dir.path()).await.unwrap(), None);
+        for _ in 0..40 {
+            if job(&json!({"job_id": old})).unwrap().1.exit.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(job(&json!({"job_id": old})).unwrap().1.exit.lock().is_some(), "the older server of the same directory, on another port, was stopped");
     }
 
     #[tokio::test]

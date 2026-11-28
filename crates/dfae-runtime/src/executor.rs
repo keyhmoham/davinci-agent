@@ -67,6 +67,8 @@ const CONDENSE_MIN_TOKENS: usize = 1500;
 
 /// How much of a step's output is kept in its summary. Roomy: it is trimmed to the tier that reads it.
 const STEP_SUMMARY_TOKENS: usize = 900;
+/// The same for an output that is a list of records (compacted, one per line): passed on whole up to this size.
+const RECORDS_SUMMARY_TOKENS: usize = 4000;
 
 /// How much of an earlier step's output goes into a prompt. Both hosted models are paid by the token: the planner gets a tight
 /// summary; the worker a little more, because it often has to write something from it.
@@ -249,7 +251,15 @@ impl Inner {
                     .filter_map(|d| plan.step(d))
                     .map(|d| {
                         let label = d.tool.clone().or_else(|| (d.kind == StepKind::Agent).then(|| "agent".to_string()));
-                        (d.id.clone(), label, d.summary.clone().unwrap_or_default(), d.output.clone().unwrap_or_default())
+                        let mut summary = d.summary.clone().unwrap_or_default();
+                        // a step after a write is told what was written, not only "wrote 26 bytes" (seen: a reply that the file said
+                        // "none stale" when it listed five issues)
+                        if matches!(d.tool.as_deref(), Some("fs_write" | "fs_append"))
+                            && let Some(c) = d.args.get("content").and_then(|c| c.as_str()).filter(|c| !c.is_empty())
+                        {
+                            summary.push_str(&format!("\n[what was written]\n{}", tokens::truncate_tokens(c, 400)));
+                        }
+                        (d.id.clone(), label, summary, d.output.clone().unwrap_or_default())
                     })
                     .collect()
             };
@@ -275,6 +285,37 @@ impl Inner {
 
         // ---- acting phase: a planner's intent becomes an action, now, with the results of earlier steps in hand ----
         let mut step = step;
+        // "the next page, if there is one": what the earlier call returned says whether there is, and what its cursor is
+        if let Some(last_page) = self.continue_listing(ctx, &mut step, &deps).await {
+            if last_page {
+                {
+                    let mut r = ctx.rec.lock().await;
+                    if let Some(s) = r.plan.as_mut().and_then(|p| p.step_mut(id)) {
+                        s.status = StepStatus::Skipped;
+                        s.summary = Some("no further page: the earlier call returned the last one".into());
+                        s.finished_at = Some(Utc::now());
+                    }
+                }
+                self.emit(
+                    ctx,
+                    EventKind::StepUpdate {
+                        step_id: id.into(),
+                        status: StepStatus::Skipped,
+                        tool: step_label(&step),
+                        summary: Some("no further page".into()),
+                        error: None,
+                        attempts: step.attempts,
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            if let Some(s) = ctx.rec.lock().await.plan.as_mut().and_then(|p| p.step_mut(id)) {
+                s.args = step.args.clone();
+                s.brief = false;
+                s.how = step.how.clone();
+            }
+        }
         let prepared: Result<(), StepFailure> = if step.brief {
             match self.implement_step(ctx, &step, &deps, None).await {
                 Ok(done) => {
@@ -404,6 +445,9 @@ impl Inner {
 
         match result {
             Ok(out) => {
+                if let Some(t) = step.tool.as_deref().filter(|t| step.kind == StepKind::Tool && dfae_mcp::server_of(t).is_some()) {
+                    self.mcp_outcome(ctx, t, &step.args, Ok(())).await;
+                }
                 let content = out.content;
                 let hits = dfae_core::safety::scan_injection(&content);
                 // what comes from outside (the web, an outside service) is extracted from, never summarised by a model
@@ -416,6 +460,15 @@ impl Inner {
                     if untrusted { self.quarantined_summary(ctx, &step, &content).await } else { tokens::compress_text(&content, STEP_SUMMARY_TOKENS) };
                 if !untrusted && let Some(c) = self.condense(ctx, &step, &content).await {
                     summary = c;
+                }
+                // the whole output, as a file a script can read: counts, totals, medians and date arithmetic over a list are computed by
+                // code from all of it, never by a model from a summary of it (Anthropic, "Code execution with MCP", 2025: results
+                // filtered in code; seen: "the exact numbers cannot be reported: the evidence shows a selection of the records")
+                if step.kind == StepKind::Tool
+                    && (untrusted || content.len() > 8000)
+                    && let Some(file) = self.save_output(ctx, id, &content)
+                {
+                    summary.push_str(&format!("\n[full output: {file} — a script reads it to count, sum, sort or filter]"));
                 }
                 if !hits.is_empty() && step.kind == StepKind::Tool {
                     summary = format!("[flagged: possible prompt injection ({})] {summary}", hits.join(", "));
@@ -458,6 +511,12 @@ impl Inner {
                 Ok(())
             }
             Err(f) => {
+                if let Some(t) = step.tool.as_deref().filter(|t| step.kind == StepKind::Tool && dfae_mcp::server_of(t).is_some()) {
+                    self.mcp_outcome(ctx, t, &step.args, Err((&f.kind, &f.message))).await;
+                }
+                if let Some(t) = step.tool.as_deref().filter(|_| step.kind == StepKind::Tool) {
+                    self.note_tool_failure(ctx, t, &step.args, &f.kind, &f.message).await;
+                }
                 {
                     let mut r = ctx.rec.lock().await;
                     if let Some(s) = r.plan.as_mut().and_then(|p| p.step_mut(id)) {
@@ -507,9 +566,13 @@ impl Inner {
             deps.iter()
                 .map(|(id, tool, summary, output)| {
                     let body = if lazy_on {
-                        if expand.contains(id) { tokens::compress_text(output, 600) } else { tokens::truncate_tokens(summary, 40) }
+                        if expand.contains(id) {
+                            tokens::compress_text(output, 600)
+                        } else {
+                            tokens::truncate_tokens(summary, crate::quarantine::records_cap(summary, 40))
+                        }
                     } else {
-                        tokens::truncate_tokens(summary, cap)
+                        tokens::truncate_tokens(summary, crate::quarantine::records_cap(summary, cap))
                     };
                     dfae_core::safety::wrap_untrusted(&format!("{id} {}", tool.as_deref().unwrap_or("reasoning")), &body)
                 })
@@ -518,6 +581,12 @@ impl Inner {
         };
         let ids: Vec<String> = deps.iter().map(|d| d.0.clone()).collect();
         let mut user = format!("STEP: {}\n{ctx_text}\nINPUTS:\n{}", step.description, render(&[]));
+        // what this task changed, the worker's own fixes included: a reply that explains "what was fixed" is written from them (seen: all
+        // tests passing, and "which bugs were corrected is not available in the context I have")
+        let changes = change_log(ctx.rec.lock().await.plan.as_ref());
+        if !changes.is_empty() {
+            user.push_str(&format!("\nCHANGES MADE IN THIS TASK:\n{changes}"));
+        }
         if lazy_on {
             user.push_str(&economy::lazy::need_instruction(&ids));
         }
@@ -661,6 +730,7 @@ impl Inner {
         let mut approval_reason: Option<String> = None;
         match self.policy.check(&meta, &args, tainted) {
             dfae_tools::PolicyDecision::Deny(m) => return Err(StepFailure::new(ErrorKind::Policy, m)),
+            dfae_tools::PolicyDecision::Invalid(m) => return Err(StepFailure::new(ErrorKind::InvalidArgs, m)),
             dfae_tools::PolicyDecision::RequireApproval(r) => approval_reason = Some(r),
             dfae_tools::PolicyDecision::Allow => {}
         }
@@ -716,6 +786,8 @@ impl Inner {
                 }
             }
         };
+        // a step that wants the whole list gets it: the service's pages are followed here, not planned as steps
+        let out = if out.ok && meta.category == "mcp" { self.follow_pages(ctx, step, &meta, &tool, &args, &tctx, out).await } else { out };
         let content = dfae_core::safety::redact_secrets(&out.content);
         if out.ok
             && let (Some(sh), Some(k)) = (&shared, cache_key)
@@ -729,7 +801,10 @@ impl Inner {
             && step.expect.is_none()
             && args.get("background").and_then(|b| b.as_bool()) != Some(true)
             && out.exit_code.is_some_and(|c| c > 0 && c < 128)
-            && args.get("command").and_then(|c| c.as_str()).is_some_and(crate::implement::probe_like);
+            // ... and so did a run whose purpose is to see what fails ("run the tests and capture the failure output"): its failing
+            // is its finding, not a step to fix (seen: the fix loop rewrote the module during the diagnostic run, then the planned fix
+            // rewrote it again)
+            && (args.get("command").and_then(|c| c.as_str()).is_some_and(crate::implement::probe_like) || crate::implement::diagnostic(&step.description));
         if !out.ok && !probe {
             return Err(StepFailure::new(
                 ErrorKind::Other,
@@ -773,17 +848,235 @@ impl Inner {
 
     /// The summary of untrusted output (`quarantine.rs`): lines that read like instructions to a model dropped; a short output passed on as
     /// it is; a long one reduced to the lines the worker model selects by number — verbatim, never in a model's own words.
+    /// The workspace files a failure is about, numbered, at most `budget` characters: the files it names (a traceback's paths, `test_x.py:275`),
+    /// then the other source files of their directory (a test that fails names the test, and the module it tests is what is wrong).
+    fn files_in_failure(&self, failure: &str, cwd: Option<&str>, budget: usize) -> String {
+        static PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"[\w./-]*[\w-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go|java|rb|php|c|h|cpp|toml|json|yaml|yml|cfg|ini|html|css)\b"#).unwrap()
+        });
+        let ws = self.policy.workspace().to_path_buf();
+        let resolve = |p: &str| -> Option<std::path::PathBuf> {
+            let p = p.trim_start_matches("./");
+            let rel = p.strip_prefix(&format!("{}/", ws.display())).unwrap_or(p);
+            [cwd.map(|c| format!("{c}/{rel}")), Some(rel.to_string())]
+                .into_iter()
+                .flatten()
+                .filter_map(|c| self.policy.guard().read_path(&c).ok())
+                .find(|f| f.is_file() && !f.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | ".venv" | "site-packages" | ".git"))))
+        };
+        let mut picked: Vec<std::path::PathBuf> = Vec::new();
+        for m in PATH.find_iter(failure) {
+            if let Some(f) = resolve(m.as_str())
+                && !picked.contains(&f)
+            {
+                picked.push(f);
+            }
+        }
+        // the code a failing file imports (`from timer import …`, `import { Tabs } from './Tabs'`): a failing test names itself, and what it
+        // tests is in the module it imports (seen: `tests/test_timer.py` failing, `timer.py` one directory up and never shown)
+        let mut imported: Vec<std::path::PathBuf> = Vec::new();
+        for f in &picked {
+            for m in local_imports(f) {
+                if !picked.contains(&m) && !imported.contains(&m) && self.policy.guard().read_path(&m.to_string_lossy()).is_ok() {
+                    imported.push(m);
+                }
+            }
+        }
+        picked.extend(imported);
+        // the source files beside them, and above a test directory (tests last: what is tested comes first)
+        let mut dirs: Vec<std::path::PathBuf> = picked.iter().filter_map(|f| f.parent().map(|d| d.to_path_buf())).collect();
+        let above: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .filter(|d| d.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "tests" | "test" | "__tests__" | "spec" | "specs")))
+            .filter_map(|d| d.parent().map(|p| p.to_path_buf()))
+            .collect();
+        dirs.extend(above);
+        dirs.dedup();
+        for d in dirs {
+            let mut siblings: Vec<std::path::PathBuf> = std::fs::read_dir(&d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| PATH.is_match(&format!("x.{e}"))))
+                .collect();
+            siblings.sort_by_key(|p| (p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("test")), p.clone()));
+            for s in siblings.into_iter().take(6) {
+                if !picked.contains(&s) {
+                    picked.push(s);
+                }
+            }
+        }
+        let mut out = String::new();
+        for f in picked {
+            let Ok(text) = std::fs::read_to_string(&f) else { continue };
+            if text.len() > 40_000 {
+                continue;
+            }
+            let rel = f.strip_prefix(&ws).unwrap_or(&f).display().to_string();
+            let numbered: String = text.lines().enumerate().map(|(n, l)| format!("{:>4} {l}\n", n + 1)).collect();
+            let room = budget.saturating_sub(out.len());
+            if room < 400 {
+                break;
+            }
+            let body: String = if numbered.len() > room { format!("{}… [cut]\n", numbered.chars().take(room - 20).collect::<String>()) } else { numbered };
+            out.push_str(&format!("--- {rel}\n{body}"));
+        }
+        out
+    }
+
+    /// The rest of a list, when the step wants all of it and the service says there is more: the cursor followed up to
+    /// `paging::MAX_MORE_PAGES` pages more, and the pages merged into one result (see `paging`).
+    #[allow(clippy::too_many_arguments)]
+    async fn follow_pages(
+        &self,
+        ctx: &Arc<TaskCtx>,
+        step: &Step,
+        meta: &ToolMetadata,
+        tool: &Arc<dyn Tool>,
+        args: &Value,
+        tctx: &ToolContext,
+        first: ToolOutput,
+    ) -> ToolOutput {
+        use crate::paging::{MAX_CHARS, MAX_MORE_PAGES, cursor_param, merge, next_cursor, wants_all};
+        let Some(param) = cursor_param(meta) else { return first };
+        let goal = ctx.rec.lock().await.goal.clone();
+        if args.get(&param).is_some() || !(wants_all(&step.description) || wants_all(&goal)) {
+            return first;
+        }
+        let mut pages = vec![first.content.clone()];
+        let mut size = first.content.len();
+        while let Some(cursor) = next_cursor(pages.last().map(String::as_str).unwrap_or("")) {
+            if pages.len() > MAX_MORE_PAGES || size > MAX_CHARS || ctx.cancel.is_cancelled() {
+                break;
+            }
+            let mut a = args.clone();
+            a[&param] = Value::String(cursor);
+            let limit = tool.max_runtime(&a).min(self.time_left(ctx).await);
+            match tokio::time::timeout(limit, tool.execute(a, tctx.clone())).await {
+                Ok(Ok(o)) if o.ok => {
+                    size += o.content.len();
+                    pages.push(o.content);
+                }
+                // a page that does not come is no reason to lose the ones that did: the merged result says there is more
+                _ => break,
+            }
+        }
+        if pages.len() == 1 {
+            return first;
+        }
+        let Some(merged) = merge(&pages) else { return first };
+        let more = if next_cursor(&merged).is_some() { " (and the service has more)" } else { "" };
+        self.emit(ctx, EventKind::Repaired { step_id: step.id.clone(), note: format!("followed the list over {} pages{more}", pages.len()) }).await;
+        ToolOutput { content: merged, ..first }
+    }
+
+    /// A planned step that only continues a listing ("retrieve the next page with the returned cursor"): `Some(true)` when the earlier
+    /// call of the same tool was the last page (the step is skipped); `Some(false)` when it had more, and the step now carries that call's
+    /// arguments and its cursor; `None` when the step is not such a continuation.
+    async fn continue_listing(&self, ctx: &Arc<TaskCtx>, step: &mut Step, deps: &[(String, Option<String>, String, String)]) -> Option<bool> {
+        let tool = step.tool.clone().filter(|t| dfae_mcp::server_of(t).is_some())?;
+        let meta = self.tools.meta(&tool)?;
+        let param = crate::paging::cursor_param(&meta)?;
+        if !crate::paging::continues(&step.description) || step.args.get(&param).is_some() {
+            return None;
+        }
+        // the earlier calls of this tool this step comes after, latest first, with their whole output (the plan keeps a cut of it)
+        let earlier: Vec<(Value, String)> = {
+            let r = ctx.rec.lock().await;
+            let plan = r.plan.as_ref()?;
+            deps.iter()
+                .rev()
+                .filter(|(_, label, _, _)| label.as_deref() == Some(tool.as_str()))
+                .filter_map(|(id, _, _, out)| {
+                    let full = std::fs::read_to_string(self.policy.workspace().join(Self::output_file(&ctx.id, id, true))).unwrap_or_else(|_| out.clone());
+                    plan.step(id).map(|s| (s.args.clone(), full))
+                })
+                .collect()
+        };
+        let (args, output) = earlier.first()?;
+        match crate::paging::next_cursor(output) {
+            None => Some(true),
+            Some(cursor) => {
+                let mut a = args.as_object().cloned().unwrap_or_default();
+                a.insert(param, Value::String(cursor));
+                step.args = Value::Object(a);
+                step.brief = false;
+                step.how = Some("rules".into());
+                Some(false)
+            }
+        }
+    }
+
+    /// Where a step's whole output is kept for scripts: `.dfae/out/<task>/<step>.json` (or `.txt`), relative to the workspace.
+    pub(crate) fn output_file(task_id: &str, step_id: &str, json: bool) -> String {
+        format!(".dfae/out/{}/{step_id}.{}", &task_id[..task_id.len().min(8)], if json { "json" } else { "txt" })
+    }
+
+    fn save_output(&self, ctx: &Arc<TaskCtx>, step_id: &str, content: &str) -> Option<String> {
+        let json = serde_json::from_str::<Value>(content.trim()).is_ok();
+        let rel = Self::output_file(&ctx.id, step_id, json);
+        let path = self.policy.workspace().join(&rel);
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, content).ok()?;
+        Some(rel)
+    }
+
+    /// A tool that fails twice with the same error, where the error names none of what it was asked (`no search engine returned results`,
+    /// `the service is not configured`), is broken for this task whatever it is asked: it is withdrawn, and the planner is told why, rather
+    /// than planned again round after round (seen: four re-plans, each searching the web again with other words). An error that names its
+    /// arguments (`HTTP 429 for https://a.example/x`) says something about those arguments, and never withdraws the tool.
+    async fn note_tool_failure(&self, ctx: &Arc<TaskCtx>, tool: &str, args: &Value, kind: &ErrorKind, message: &str) {
+        if matches!(kind, ErrorKind::Policy | ErrorKind::Cancelled | ErrorKind::Withheld | ErrorKind::InvalidArgs) || !error_ignores_args(message, args) {
+            return;
+        }
+        let key = format!("{tool} {}", crate::step_agent::fingerprint(message));
+        let n = {
+            let mut f = ctx.tool_failures.lock();
+            let n = f.entry(key).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if n >= 2 && !ctx.withdrawn.lock().iter().any(|(t, _)| t == tool) {
+            let why: String = message.lines().next().unwrap_or("").chars().take(160).collect();
+            ctx.withdrawn.lock().push((tool.to_string(), why.clone()));
+            // a plan that names it again is refused at validation ("not available for this task"), not run once more
+            ctx.allowed.lock().retain(|t| t != tool);
+            self.emit(ctx, EventKind::Warning { message: format!("{tool} is withdrawn from this task: it failed twice the same way whatever it was asked ({why})") })
+                .await;
+        }
+    }
+
     async fn quarantined_summary(&self, ctx: &Arc<TaskCtx>, step: &Step, content: &str) -> String {
         use crate::quarantine::{clean_lines, dropped_note};
         let (lines, dropped) = clean_lines(content);
         let note = dropped_note(dropped);
         let all = lines.join("\n");
-        if tokens::estimate_tokens(&all) <= STEP_SUMMARY_TOKENS || !self.models.has(Tier::Worker) {
-            return format!("{}{note}", tokens::compress_text(&all, STEP_SUMMARY_TOKENS));
+        // A list of records (an outside service's issues, orders, users) is passed on whole while it fits a larger budget: a selection
+        // of a list answers "list them" with some of them (seen: 4 of a workspace's 21 issues, presented as all of them).
+        let records = crate::quarantine::record_count(&lines);
+        let budget = if records > 0 { RECORDS_SUMMARY_TOKENS } else { STEP_SUMMARY_TOKENS };
+        if tokens::estimate_tokens(&all) <= budget || !self.models.has(Tier::Worker) {
+            return format!("{}{note}", tokens::compress_text(&all, budget));
         }
+        if records > 0 {
+            let goal = ctx.rec.lock().await.goal.clone();
+            let task = format!("{goal} {}", step.description);
+            if let Some(p) = crate::quarantine::project_lines(&lines, &task, budget) {
+                return format!("{}\n[each record cut to its main fields; the step's full output has the rest]{note}", p.join("\n"));
+            }
+            if let Some(p) = crate::quarantine::project_tight(&lines, &task, budget) {
+                return format!("{}{note}", p.join("\n"));
+            }
+        }
+        let partial = if records > 0 {
+            format!("\n[a selection: the full output has {records} record(s); count or list from the step's full output, not from these lines]")
+        } else {
+            String::new()
+        };
         match self.select_lines(ctx, step, &lines).await {
-            Some(picked) => format!("{picked}{note}"),
-            None => format!("{}{note}", tokens::compress_text(&all, STEP_SUMMARY_TOKENS)),
+            Some(picked) => format!("{picked}{partial}{note}"),
+            None => format!("{}{partial}{note}", tokens::compress_text(&all, budget)),
         }
     }
 
@@ -860,6 +1153,7 @@ impl Inner {
         self.set_status(ctx, TaskStatus::WaitingForApproval).await;
         self.persist(ctx).await;
         let ttl = Duration::from_secs(self.cfg.approval_ttl_secs);
+        let waiting = std::time::Instant::now();
         let decision = tokio::select! {
             _ = ctx.cancel.cancelled() => Err("cancelled".to_string()),
             r = tokio::time::timeout(ttl, rx) => match r {
@@ -868,6 +1162,7 @@ impl Inner {
                 Err(_) => Err("approval expired".to_string()),
             },
         };
+        ctx.waited_secs.fetch_add(waiting.elapsed().as_secs(), std::sync::atomic::Ordering::Relaxed);
         let (status, result) = match decision {
             Ok(true) => (ApprovalStatus::Approved, Ok(())),
             Ok(false) => (ApprovalStatus::Denied, Err("approval denied".to_string())),
@@ -1344,14 +1639,23 @@ impl Inner {
             let tried: Vec<&str> = turns.iter().map(|(a, _, _)| a.as_str()).collect();
             format!("THE WORKER ALREADY TRIED ({} actions): {} — {why}", tried.len(), tokens::truncate_tokens(&tried.join("; "), 120))
         };
+        let step_cwd = step.args.get("cwd").and_then(|c| c.as_str()).map(String::from);
         for k in 1..=self.cfg.economy.step_agent_turns {
+            // the files the failure is about, as they are now: read for the worker every turn, so it never spends its actions re-reading
+            // them piece by piece (seen: 12 of 12 actions spent on `cat` and `sed -n 60,120p`, older reads being masked)
+            let files = self.files_in_failure(problem, failure_dir(&step.args).as_deref(), 14_000);
             let user = format!(
-                "GOAL: {}\nFAILED STEP {id} ({}): {}\nARGS: {}\nFAILURE: {}\n{}\nTOOLS:\n{catalog}\nDONE SO FAR:\n{}",
+                "GOAL: {}\nFAILED STEP {id} ({}): {}\nARGS: {}\nFAILURE: {}\n{}{}\nTOOLS:\n{catalog}\nDONE SO FAR:\n{}",
                 tokens::truncate_tokens(&goal, 200),
                 step.tool.as_deref().unwrap_or("reasoning"),
                 tokens::truncate_tokens(&step.description, 80),
                 tokens::truncate_tokens(&step.args.to_string(), 200),
                 clip_error(problem, 500),
+                {
+                    let own = crate::validate::own_tests(&ctx.rec.lock().await.clone());
+                    let own = if own.is_empty() { String::new() } else { format!("TESTS THIS TASK WROTE: {}\n", own.join(", ")) };
+                    if files.is_empty() { own } else { format!("{own}FILES (their current content; do not read them again):\n{files}\n") }
+                },
                 self.shell_environment(true),
                 if turns.is_empty() { "nothing yet".to_string() } else { render_history(&turns, 2) }
             );
@@ -1382,8 +1686,56 @@ impl Inner {
                     self.emit(ctx, EventKind::Repaired { step_id: id.into(), note: format!("fixed by the worker ({} actions): {summary}", turns.len()) }).await;
                     return true;
                 }
-                Some(Action::Tool { tool, mut args, why }) => {
+                Some(Action::Tool { mut tool, mut args, why }) => {
+                    // arguments that fit none of the named tool's parameters but exactly one other tool's are that tool's (seen:
+                    // `shell_kill {"command": "grep …"}`, refused twice for a missing job_id)
+                    if let Some(m) = self.tools.meta(&tool)
+                        && m.validate_args(&args).is_err()
+                        && let Some(obj) = args.as_object()
+                        && !obj.is_empty()
+                    {
+                        let fits: Vec<&String> = tools
+                            .iter()
+                            .filter(|t| **t != tool)
+                            .filter(|t| self.tools.meta(t).is_some_and(|o| o.validate_args(&args).is_ok() && obj.keys().all(|k| o.params.iter().any(|p| &p.name == k))))
+                            .collect();
+                        if let [only] = fits.as_slice() {
+                            tool = (*only).clone();
+                        }
+                    }
+                    // `cd projects/x && …` with cwd projects/x already: the cd fails where the command runs
+                    if tool == "shell" {
+                        let cwd = args.get("cwd").and_then(|c| c.as_str()).map(String::from).or(step_cwd.clone());
+                        if let (Some(cwd), Some(cmd)) = (cwd, args.get("command").and_then(|c| c.as_str()).map(String::from))
+                            && let Some(rest) = crate::implement::strip_redundant_cd(&cmd, &cwd)
+                        {
+                            args["command"] = json!(rest);
+                            args["cwd"] = json!(cwd);
+                        }
+                    }
                     let shown = format!("{tool} {}", tokens::truncate_tokens(&args.to_string(), 60));
+                    // a read of what FILES already shows costs a turn and a tool call for nothing (seen: 12 of 12 calls spent on `cat`)
+                    if let Some(f) = rereads_shown(&tool, &args, &files) {
+                        turns.push((shown, false, format!("not run: {f} is shown in FILES above, as it is now; work from it")));
+                        continue;
+                    }
+                    // a fix is a change, not a new file in place of the old one (seen: `cat > inventory.py <<'EOF'` with a class of
+                    // another interface, and the tests it had to pass calling methods that were gone)
+                    if tool == "shell"
+                        && let Some(f) = args.get("command").and_then(|c| c.as_str()).and_then(crate::step_agent::overwrites_source)
+                    {
+                        let cmd = args.get("command").and_then(|c| c.as_str()).unwrap_or("");
+                        let cd = cmd.trim_start().strip_prefix("cd ").and_then(|r| r.split(['&', ';']).next()).map(|d| d.trim().to_string());
+                        let dirs = [args.get("cwd").and_then(|c| c.as_str()).map(String::from), step_cwd.clone(), cd, Some(String::new())];
+                        let exists = dirs.iter().flatten().any(|d| {
+                            let rel = if d.is_empty() { f.clone() } else { format!("{}/{f}", d.trim_end_matches('/')) };
+                            self.policy.guard().read_path(&rel).is_ok_and(|p| p.is_file())
+                        });
+                        if exists {
+                            turns.push((shown, false, format!("refused: this rewrites the whole of {f}; change only the faulty lines with fs_edit (old_string copied from FILES)")));
+                            continue;
+                        }
+                    }
                     if !tools.contains(&tool) {
                         turns.push((shown, false, format!("'{tool}' is not one of the TOOLS")));
                         continue;
@@ -1678,5 +2030,207 @@ mod port_tests {
         assert_eq!(s.args["command"], "python3 -m http.server 8001 --bind 0.0.0.0");
         assert_eq!(s.expect.as_deref(), Some("http://localhost:8001 serves the page"));
         assert_eq!(s.description, "serve on port 8001");
+    }
+}
+
+/// The error says nothing about the arguments: none of their values (a query, a URL, a path) is in it.
+fn error_ignores_args(message: &str, args: &Value) -> bool {
+    let m = message.to_lowercase();
+    fn strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.to_lowercase()),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let mut vals = Vec::new();
+    strings(args, &mut vals);
+    // a value, or a piece of one the error quotes (a URL or a path cut short: `https://deepwiki.c…`)
+    let quoted = m
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| c == '…' || c == '.' || c == ',' || c == ':' || c == '(' || c == ')' || c == '"' || c == '\''))
+        .filter(|w| w.chars().count() >= 8);
+    let names = vals.iter().filter(|v| v.len() >= 4).any(|v| m.contains(v.as_str())) || quoted.into_iter().any(|w| vals.iter().any(|v| v.contains(w)));
+    !names
+}
+
+#[cfg(test)]
+mod withdraw_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_error_that_names_none_of_the_arguments_is_the_tools_own() {
+        let no_engine = "no search engine returned results (duckduckgo: no results); set SEARXNG_URL or BRAVE_API_KEY";
+        assert!(error_ignores_args(no_engine, &json!({"query": "tokio work stealing", "max_results": 5})));
+        assert!(!error_ignores_args("HTTP 429 for https://deepwiki.com/tokio-rs/tokio/2-runtime-architecture", &json!({"url": "https://deepwiki.com/tokio-rs/tokio/2-runtime-architecture"})));
+        assert!(!error_ignores_args("HTTP 429 for https://deepwiki.c…", &json!({"url": "https://deepwiki.com/tokio-rs/tokio/2-runtime-architecture"})), "a quoted, cut URL still names it");
+        assert!(!error_ignores_args("no such file: src/a.rs", &json!({"path": "src/a.rs"})));
+    }
+}
+
+/// `.dfae/out/<task>/sN.json`: what the planner is told a step's whole output will be saved as.
+pub(crate) fn step_output_pattern(task_id: &str) -> String {
+    Inner::output_file(task_id, "sN", true)
+}
+
+/// One line per change the task made, in order (writes, edits, commands that change things, the step agent's fixes among them).
+pub(crate) fn change_log(plan: Option<&Plan>) -> String {
+    let Some(plan) = plan else { return String::new() };
+    let lines: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Succeeded && s.kind == StepKind::Tool)
+        .filter_map(|s| {
+            let a = |k: &str| s.args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            match s.tool.as_deref()? {
+                "fs_write" => Some(format!("{}: wrote {} ({} bytes)", s.id, a("path"), a("content").len())),
+                "fs_edit" => Some(format!(
+                    "{}: in {} replaced `{}` with `{}`",
+                    s.id,
+                    a("path"),
+                    tokens::truncate_tokens(a("old_string"), 40),
+                    tokens::truncate_tokens(a("new_string"), 40)
+                )),
+                "shell" if !crate::implement::probe_like(a("command")) => {
+                    Some(format!("{}: ran {}", s.id, tokens::truncate_tokens(a("command"), 120)))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    tokens::truncate_tokens(&lines.join("\n"), 1200)
+}
+
+/// Where a failing command ran: its `cwd`, or the directory it `cd`s into first (`cd projects/app && pytest`), whose relative paths
+/// (`tests/test_timer.py`) the failure's are.
+pub(crate) fn failure_dir(args: &Value) -> Option<String> {
+    if let Some(c) = args.get("cwd").and_then(|c| c.as_str()).filter(|c| !c.is_empty() && *c != ".") {
+        return Some(c.to_string());
+    }
+    let cmd = args.get("command").and_then(|c| c.as_str())?;
+    let rest = cmd.trim_start().strip_prefix("cd ")?;
+    let dir = rest.split(['&', ';', '|']).next()?.trim().trim_matches(['"', '\'']);
+    (!dir.is_empty()).then(|| dir.to_string())
+}
+
+/// The workspace files a source file imports by a local name: Python's `import x` / `from x import y` / `from .x import y` (a module beside
+/// it or in its package root), and JavaScript/TypeScript's relative imports (`from './Tabs'`).
+pub(crate) fn local_imports(file: &std::path::Path) -> Vec<std::path::PathBuf> {
+    static PY: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*(?:from\s+(\.*[\w.]+)\s+import|import\s+([\w.]+))").unwrap());
+    static JS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?:from|import|require\()\s*['"](\.{1,2}/[^'"]+)['"]"#).unwrap());
+    let Ok(text) = std::fs::read_to_string(file) else { return vec![] };
+    let Some(dir) = file.parent() else { return vec![] };
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut out = Vec::new();
+    if ext == "py" {
+        // a test in tests/ imports modules of the project root
+        let roots: Vec<&std::path::Path> = std::iter::once(dir).chain(dir.parent()).collect();
+        for c in PY.captures_iter(&text) {
+            let name = c.get(1).or(c.get(2)).map(|m| m.as_str()).unwrap_or("").trim_start_matches('.');
+            let rel = name.replace('.', "/");
+            for r in &roots {
+                for cand in [r.join(format!("{rel}.py")), r.join(&rel).join("__init__.py")] {
+                    if cand.is_file() && !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
+    } else if matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs") {
+        for c in JS.captures_iter(&text) {
+            let base = dir.join(&c[1]);
+            let cands = [base.clone()]
+                .into_iter()
+                .chain(["ts", "tsx", "js", "jsx", "mjs"].iter().map(|e| base.with_extension(e)))
+                .chain(["index.ts", "index.tsx", "index.js"].iter().map(|i| base.join(i)));
+            if let Some(f) = cands.into_iter().find(|f| f.is_file()) {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out.truncate(6);
+    out
+}
+
+#[cfg(test)]
+mod failure_files_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_failing_test_brings_the_code_it_imports() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir_all(p.join("app/tests")).unwrap();
+        std::fs::create_dir_all(p.join("web/src/components")).unwrap();
+        std::fs::write(p.join("app/timer.py"), "class PomodoroTimer: pass\n").unwrap();
+        std::fs::write(p.join("app/tests/test_timer.py"), "import pytest\nfrom timer import PomodoroTimer\n").unwrap();
+        std::fs::write(p.join("web/src/components/Tabs.tsx"), "export const Tabs = () => null\n").unwrap();
+        std::fs::write(p.join("web/src/components/Tabs.test.tsx"), "import { Tabs } from './Tabs'\nimport { render } from '@testing-library/react'\n").unwrap();
+        assert_eq!(local_imports(&p.join("app/tests/test_timer.py")), vec![p.join("app/timer.py")]);
+        assert_eq!(local_imports(&p.join("web/src/components/Tabs.test.tsx")), vec![p.join("web/src/components/Tabs.tsx")]);
+        assert_eq!(failure_dir(&json!({"command": "cd projects/app && python3 -m pytest -q"})).as_deref(), Some("projects/app"));
+        assert_eq!(failure_dir(&json!({"command": "pytest", "cwd": "app"})).as_deref(), Some("app"));
+    }
+}
+
+/// The file an action only reads again although FILES shows it whole (`fs_read`, or a shell command made only of `cat`, `head`, `tail`,
+/// `sed -n`, `nl` on such files): `Some(file)` when it should not be run.
+pub(crate) fn rereads_shown(tool: &str, args: &Value, files: &str) -> Option<String> {
+    let shown: Vec<&str> = files.lines().filter_map(|l| l.strip_prefix("--- ")).collect();
+    if shown.is_empty() {
+        return None;
+    }
+    let is_shown = |p: &str| {
+        let p = p.trim_matches(['"', '\'']).trim_start_matches("./");
+        !p.is_empty() && shown.iter().any(|s| *s == p || s.ends_with(&format!("/{p}")))
+    };
+    match tool {
+        "fs_read" => args.get("path").and_then(|p| p.as_str()).filter(|p| is_shown(p)).map(String::from),
+        "shell" => {
+            let cmd = args.get("command").and_then(|c| c.as_str())?;
+            let mut read_any: Option<String> = None;
+            for part in cmd.split(['&', ';', '|', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+                let words: Vec<&str> = part.split_whitespace().collect();
+                match words.first().copied() {
+                    Some("cd" | "echo") => continue,
+                    Some("cat" | "head" | "tail" | "nl" | "sed") => {
+                        if words[0] == "sed" && !words.contains(&"-n") {
+                            return None;
+                        }
+                        let paths: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-') && w.contains('.') && !w.starts_with('\'')).collect();
+                        if paths.is_empty() || !paths.iter().all(|p| is_shown(p)) {
+                            return None;
+                        }
+                        read_any = Some(paths[0].to_string());
+                    }
+                    _ => return None,
+                }
+            }
+            read_any
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod reread_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reading_again_what_files_shows_is_not_run() {
+        let files = "--- projects/app/timer.py\n   1 x\n--- projects/app/tests/test_timer.py\n   1 y\n";
+        assert!(rereads_shown("shell", &json!({"command": "cd projects/app && cat timer.py && echo ---- && sed -n 1,60p tests/test_timer.py"}), files).is_some());
+        assert!(rereads_shown("fs_read", &json!({"path": "projects/app/timer.py"}), files).is_some());
+        assert!(rereads_shown("shell", &json!({"command": "cd projects/app && python3 -m pytest -q"}), files).is_none(), "running is not reading");
+        assert!(rereads_shown("shell", &json!({"command": "cat config.toml"}), files).is_none(), "a file not shown may be read");
+        assert!(rereads_shown("shell", &json!({"command": "sed -i 's/a/b/' timer.py"}), files).is_none(), "an edit is not a read");
     }
 }

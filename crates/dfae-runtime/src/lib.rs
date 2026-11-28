@@ -6,6 +6,7 @@
 mod agents;
 mod answer;
 mod bootstrap;
+pub mod brief;
 mod bus;
 mod dispatch;
 pub mod economy;
@@ -14,7 +15,9 @@ mod executor;
 pub mod facts;
 mod implement;
 mod mcp;
+pub mod mcp_skill;
 mod pipeline;
+pub mod paging;
 pub mod plandoc;
 pub mod planner;
 mod profiles;

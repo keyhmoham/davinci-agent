@@ -354,6 +354,9 @@ pub struct Config {
     /// Share of requests that the planner model also answers the routing questions for, to measure the decision model
     /// against it (`DFAE_SHADOW_EVAL`, 0..1; default 0 = off). It spends external tokens.
     pub shadow_eval: f32,
+    /// `DFAE_BRIEF` (default `auto`): restate a complex request as a brief before planning (goal, deliverables, acceptance checks,
+    /// constraints, assumptions). `always`, or `off`.
+    pub brief: String,
     pub max_parallel: usize,
     pub approval_ttl_secs: u64,
     pub log_json: bool,
@@ -398,6 +401,9 @@ pub struct McpConfig {
     pub public_url: String,
     /// `DFAE_MCP_SIGN_IN_WAIT_SECS` (default 600): how long a task waits for the user to sign in before it goes on without.
     pub sign_in_wait_secs: u64,
+    /// `DFAE_MCP_SKILLS` (default on): the planner model writes a usage guide for each MCP server the first time a task uses it (from
+    /// its tool schemas and a few read-only sample calls), kept beside the MCP state and shown to the planner and the worker.
+    pub skills: bool,
     /// `DFAE_MCPC` (default `auto`): who authenticates and opens remote MCP servers. `auto`: the mcpc broker at
     /// `DFAE_MCPC_BROKER_URL` if set, else mcpc on this machine if installed, else nobody (servers that need no credentials only).
     /// `off`: never mcpc.
@@ -437,10 +443,12 @@ impl Config {
         let mut planner = ModelConfig::from_env("PLANNER", DEFAULT_PLANNER_MODEL, 4096, 4096, 180, "low", "medium", "");
         // the planner thinks as hard as the request needs (Ares-style adaptive effort); off: one effort for every plan
         // off by default: measured, thinking less on simple requests made plans worse (14/20 vs 19/20, more re-plans, more planner tokens)
-        if matches!(env("PLANNER_REASONING_ADAPTIVE").as_deref(), Some("on" | "true" | "1")) {
-            let level = |k: &str, d: &str| Some(env(k).unwrap_or_else(|| d.into()).to_ascii_lowercase()).filter(|v| v != "default" && !v.is_empty());
-            planner.reasoning_simple = level("PLANNER_REASONING_SIMPLE", "none");
-            planner.reasoning_complex = level("PLANNER_REASONING_COMPLEX", "medium");
+        // On by default, and never below `PLANNER_REASONING` for simple requests (thinking less than that is what measured worse): a complex
+        // request (a project, several technologies) thinks harder. `PLANNER_REASONING_ADAPTIVE=off` keeps one effort for every plan.
+        if !matches!(env("PLANNER_REASONING_ADAPTIVE").as_deref(), Some("off" | "false" | "0")) {
+            let level = |k: &str| env(k).map(|v| v.to_ascii_lowercase()).filter(|v| v != "default" && !v.is_empty());
+            planner.reasoning_simple = level("PLANNER_REASONING_SIMPLE");
+            planner.reasoning_complex = level("PLANNER_REASONING_COMPLEX").or_else(|| Some("medium".into()));
         }
         // GLM-5.3-Flash always thinks (it cannot be switched off): `low` is its least effort. Its providers: unquantised weights, zero data
         // retention and no training on the data, the best tail latency (measured 2026-11-27 on the gateway's endpoint list).
@@ -473,6 +481,7 @@ impl Config {
                     format!("http://localhost:{}", bind.rsplit(':').next().unwrap_or("8080"))
                 }),
                 sign_in_wait_secs: env_parse("DFAE_MCP_SIGN_IN_WAIT_SECS", 600u64).clamp(30, 3600),
+                skills: env_bool("DFAE_MCP_SKILLS", true),
                 mcpc: env_or("DFAE_MCPC", "auto").to_ascii_lowercase(),
                 mcpc_bin: env("DFAE_MCPC_BIN").map(PathBuf::from),
                 mcpc_home: env("DFAE_MCPC_HOME").map(PathBuf::from),
@@ -555,6 +564,7 @@ impl Config {
             },
             decision_log: env("DFAE_DECISION_LOG").map(PathBuf::from),
             shadow_eval: env_parse("DFAE_SHADOW_EVAL", 0.0f32).clamp(0.0, 1.0),
+            brief: env_or("DFAE_BRIEF", "auto").to_ascii_lowercase(),
             max_parallel: env_parse("DFAE_MAX_PARALLEL", 4),
             approval_ttl_secs: env_parse("DFAE_APPROVAL_TTL_SECS", 900),
             log_json: env_bool("DFAE_LOG_JSON", false),
@@ -573,6 +583,7 @@ impl Default for Config {
         // scripted models answer in order: a post-task call would take a reply meant for a later step
         c.economy.facts = false;
         c.economy.step_agent = false;
+        c.brief = "off".into();
         c.decision.base_url = None;
         c.decision.hosted = None;
         c.approvals = ApprovalMode::Ask; // the approval machinery is what the hermetic tests exercise

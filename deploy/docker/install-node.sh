@@ -23,4 +23,7 @@ curl -fsSL "https://nodejs.org/dist/$want/$tarball" -o "$tmp/$tarball"
 (cd "$tmp" && curl -fsSL "https://nodejs.org/dist/$want/SHASUMS256.txt" | grep " $tarball\$" | sha256sum -c -)
 mkdir -p "$prefix"
 tar -xJf "$tmp/$tarball" -C "$prefix" --strip-components=1 --no-same-owner --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'
-echo "install-node: $("$prefix/bin/node" --version), npm $("$prefix/bin/npm" --version) in $prefix"
+# fail here, not later, when the binary cannot run (a missing shared library such as libatomic.so.1)
+node_v="$("$prefix/bin/node" --version)"
+npm_v="$("$prefix/bin/npm" --version)"
+echo "install-node: $node_v, npm $npm_v in $prefix"

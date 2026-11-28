@@ -35,6 +35,7 @@ pub fn router(engine: Engine, token: Option<String>) -> Router {
         .route("/v1/mcp/servers", get(mcp_servers).post(mcp_add))
         .route("/v1/mcp/servers/{name}", axum::routing::delete(mcp_remove))
         .route("/v1/mcp/servers/{name}/sign-in", post(mcp_sign_in))
+        .route("/v1/mcp/servers/{name}/skill", get(mcp_skill))
         .route("/v1/mcp/sign-ins", post(mcp_sign_in_answer))
         .route("/v1/mcp/search", get(mcp_search))
         .route("/v1/board", get(board))
@@ -62,6 +63,10 @@ pub fn router(engine: Engine, token: Option<String>) -> Router {
         // machine) can bring the same query here instead. A browser carries no bearer token, so this is outside the API's auth: the
         // one-time `state` of a sign-in this engine started (checked again by the broker) is what authenticates it
         .route("/v1/mcp/oauth/callback", get(mcp_oauth_callback))
+        // the short sign-in link shown in the chat: redirects to the provider's (long) authorization URL of a sign-in this engine
+        // started and that is still waiting. Same footing as the callback: the unguessable `state` is the credential, and it only
+        // ever leads to a URL mcpc made (never one from the request)
+        .route("/v1/mcp/sign-in/{state}", get(mcp_sign_in_redirect))
         .merge(api)
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
@@ -163,7 +168,21 @@ async fn mcp_search(State(s): State<AppState>, Query(q): Query<McpSearchQ>) -> A
 async fn mcp_sign_in(State(s): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
     let hub = s.engine.mcp().ok_or_else(|| err(StatusCode::NOT_FOUND, "MCP is not configured"))?;
     let sign_in = hub.begin_sign_in_server(&name).await.map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!({"server": sign_in.server, "url": sign_in.url})))
+    let link = dfae_mcp::broker::sign_in_link(&s.engine.config().mcp.public_url, &sign_in.state).unwrap_or_else(|| sign_in.url.clone());
+    Ok(Json(json!({"server": sign_in.server, "url": sign_in.url, "link": link})))
+}
+
+/// The short sign-in link: on to the provider's authorization URL.
+async fn mcp_sign_in_redirect(State(s): State<AppState>, Path(state): Path<String>) -> Response {
+    let Some(hub) = s.engine.mcp() else { return sign_in_page(StatusCode::NOT_FOUND, "Not available", "MCP is not configured on this engine.") };
+    match hub.sign_in_url(&state) {
+        Some(url) => (StatusCode::SEE_OTHER, [(header::LOCATION, url.as_str()), (header::CACHE_CONTROL, "no-store")]).into_response(),
+        None => sign_in_page(
+            StatusCode::NOT_FOUND,
+            "Sign-in link expired",
+            "This sign-in link is unknown, already used, or has expired. Ask the agent again for a new one.",
+        ),
+    }
 }
 
 /// A small page for the browser.
@@ -220,6 +239,12 @@ async fn mcp_add(State(s): State<AppState>, Json(a): Json<McpAdd>) -> ApiResult<
     s.engine.mcp_add_remote(&a.name, &a.url, a.headers).await.map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let hub = s.engine.mcp().ok_or_else(|| err(StatusCode::NOT_FOUND, "MCP is not configured"))?;
     Ok(Json(json!(hub.server(&dfae_mcp::server_name(&a.name)))))
+}
+
+/// The usage guide the planner wrote for a server (see `DFAE_MCP_SKILLS`), as the planner and the worker read it.
+async fn mcp_skill(State(s): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
+    let skill = s.engine.mcp_skill(&name).ok_or_else(|| err(StatusCode::NOT_FOUND, format!("no usage guide for '{name}' yet: one is written the first time a task uses it")))?;
+    Ok(Json(skill))
 }
 
 async fn mcp_remove(State(s): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {

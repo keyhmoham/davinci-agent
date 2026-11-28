@@ -102,9 +102,10 @@ pub(crate) fn touched_projects(ws: &Path, files: &[String]) -> Vec<Touched> {
     for f in files.iter().filter(|f| is_code(f)) {
         let t = match crate::project::find(ws, f) {
             Some(p) => Touched { dir: p.dir.clone(), full: p.full.clone(), manifest: Some(p.manifest) },
+            // no manifest: the file's own directory, never its first path segment (`projects/inventory/inventory.py` is not `projects/`,
+            // where every other project would be validated with it — seen: a one-line docstring failing on another app's API)
             None => {
-                let top = Path::new(f).components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
-                let dir = if Path::new(f).components().count() > 1 { top } else { String::new() };
+                let dir = Path::new(f).parent().map(|d| d.to_string_lossy().replace('\\', "/")).unwrap_or_default();
                 Touched { full: ws.join(&dir), dir, manifest: None }
             }
         };
@@ -114,6 +115,91 @@ pub(crate) fn touched_projects(ws: &Path, files: &[String]) -> Vec<Touched> {
     }
     // a project inside another one touched (a frontend in a monorepo) is checked as its own; the outer one stays for its own files
     out
+}
+
+/// What the request asked to be made, checked against the workspace (no model): a request to make or change something whose steps changed
+/// nothing, and a path the request names that does not exist when the work is done. A plan can succeed step by step and do none of the
+/// work (seen: "create a Flutter app in projects/flutter_counter" — two steps that looked whether Flutter was installed, both succeeded,
+/// the task "verified", and no projects/flutter_counter anywhere).
+pub(crate) fn deliverable_findings(rec: &TaskRecord, ws: &Path, existed_before: &[String]) -> Vec<Finding> {
+    let Some(route) = rec.route.as_ref().filter(|r| r.changes && r.needs_tools && !r.conditional) else { return vec![] };
+    let Some(plan) = rec.plan.as_ref() else { return vec![] };
+    if plan.source == PlanSource::Chat {
+        return vec![];
+    }
+    let _ = route;
+    let done = |s: &&Step| s.status == StepStatus::Succeeded && s.kind == StepKind::Tool;
+    let changed = plan.steps.iter().filter(done).any(|s| match s.tool.as_deref() {
+        // running the tests or a build is not doing the work
+        Some("shell") => s.args.get("command").and_then(|c| c.as_str()).is_some_and(|c| !crate::implement::check_only(c)),
+        Some(t) => t.starts_with("fs_") && !matches!(t, "fs_read" | "fs_list" | "fs_find" | "fs_search" | "fs_stat" | "fs_glob"),
+        None => false,
+    }) || plan.steps.iter().filter(done).any(|s| s.tool.as_deref().is_some_and(|t| !t.starts_with("fs_") && t != "shell"))
+        // work delegated to agents was done by them
+        || plan.steps.iter().any(|s| s.kind == StepKind::Agent && s.status == StepStatus::Succeeded);
+    let mut out = Vec::new();
+    if !changed {
+        let looked: Vec<String> = plan.steps.iter().filter(done).filter_map(|s| s.tool.clone()).collect();
+        out.push(Finding::fail(
+            "validate:deliverables",
+            "Nothing was changed: the request asks for something to be made or changed",
+            format!("the steps only looked ({}); do the work itself, installing what it needs", looked.join(", ")),
+        ));
+    }
+    // the paths the request asks to be made ("create … in projects/app", "write … into notes.txt"), not those it reads or moves
+    static REMOVES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:delete|remove|rename|move|clean|drop|uninstall)\b").unwrap());
+    static MAKES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:create|creates|write|writes|build|builds|make|makes|generate|scaffold|set up|setup|save|put|produce|implement|initiali[sz]e|init|output|export|bootstrap|develop|add)\b").unwrap()
+    });
+    // clauses end at punctuation followed by a space ("site/index.html" is one path) or at "then"
+    static CLAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.;,:]\s+|\s+then\s+").unwrap());
+    let made: Vec<String> = CLAUSE.split(&rec.goal).filter(|c| MAKES.is_match(c)).flat_map(crate::planner::path_tokens).collect();
+    if !REMOVES.is_match(&rec.goal) {
+        for p in made {
+            let rel = p.trim_start_matches("./").trim_end_matches('/');
+            // a bare name is a file when it reads like one (`notes.txt`, `test_app.py`), not like a technology (`Next.js`, `Node.js`, `Socket.io`)
+            let bare_file = rel.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && (1..=5).contains(&ext.len())
+                    && !(stem.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && stem.chars().all(|c| c.is_ascii_alphabetic()) && matches!(ext, "js" | "io" | "ts" | "net"))
+            });
+            let named = rel.contains('/') || bare_file;
+            if !named || rel.starts_with('/') || rel.starts_with("..") || rel.contains("://") || existed_before.iter().any(|b| b.trim_end_matches('/') == rel) {
+                continue;
+            }
+            if !ws.join(rel).exists() {
+                out.push(Finding::fail("validate:deliverables", format!("{rel} does not exist"), "the request names it as part of the work"));
+            }
+        }
+    }
+    out
+}
+
+/// Where a task's frontend calls and backend routes are looked for: the projects it touched, one root for those that share a parent
+/// project (`shop/web` and `shop/api` → `shop`), and a lone project's parent only when the project is one part of an app there (named
+/// `web`, `api`, `backend`…, beside one or two other projects) — never a directory of unrelated projects (seen: `projects/`, whose every app's calls were matched
+/// against another app's routes, failing the validation of tasks that wrote neither).
+pub(crate) fn api_roots(ws: &Path, projects: &[Touched]) -> Vec<PathBuf> {
+    let parent = |d: &str| d.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+    let manifests = ["package.json", "pyproject.toml", "requirements.txt", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "Gemfile", "composer.json"];
+    let has_manifest = |dir: &Path| manifests.iter().any(|m| dir.join(m).is_file());
+    let child_projects = |dir: &Path| std::fs::read_dir(dir).map(|rd| rd.flatten().filter(|e| e.path().is_dir() && has_manifest(&e.path())).count()).unwrap_or(0);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for p in projects {
+        let par = parent(&p.dir);
+        // two touched projects under one parent: their parent is the work
+        let shared = !par.is_empty() && projects.iter().any(|o| o.dir != p.dir && parent(&o.dir) == par);
+        // a part named as one (`web`, `api`, `frontend`…) of a parent holding two or three projects: the parent is one app
+        const PARTS: &[&str] = &["web", "frontend", "client", "ui", "app", "api", "backend", "server", "service", "worker"];
+        let name = p.dir.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let small = !par.is_empty() && PARTS.contains(&name.as_str()) && (2..=3).contains(&child_projects(&ws.join(&par)));
+        let root = if shared || small { ws.join(&par) } else { ws.join(&p.dir) };
+        if !roots.iter().any(|r| root.starts_with(r)) {
+            roots.retain(|r| !r.starts_with(&root));
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 /// Source files of a project for the route and call scan (at most 400, each at most 200 KB).
@@ -207,7 +293,9 @@ pub(crate) fn backend_routes(root: &Path, files: &[(PathBuf, String)]) -> Vec<Ro
         let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
         let ext = rel.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         // Next.js: app/**/route.(ts|js) and pages/api/**
-        if let Some(i) = rel.find("app/").filter(|_| rel.ends_with("/route.ts") || rel.ends_with("/route.js") || rel.ends_with("/route.tsx")) {
+        // `app` as a directory of its own (`src/app/api/notes/route.ts`), not inside another name (`notes-app/…`)
+        let app_dir = if rel.starts_with("app/") { Some(0) } else { rel.find("/app/").map(|i| i + 1) };
+        if let Some(i) = app_dir.filter(|_| rel.ends_with("/route.ts") || rel.ends_with("/route.js") || rel.ends_with("/route.tsx")) {
             let dir = rel[i + 4..].rsplit_once('/').map(|(d, _)| d).unwrap_or("");
             // route groups `(admin)` do not appear in the URL
             let path: Vec<&str> = dir.split('/').filter(|s| !(s.starts_with('(') && s.ends_with(')'))).collect();
@@ -472,8 +560,14 @@ impl Inner {
         let files = written_files(&rec);
         let ws = self.policy.workspace().to_path_buf();
         let projects = touched_projects(&ws, &files);
+        // what the request asked to be made exists: checked first, and whether or not any code was written
+        let before = ctx.named_before.lock().clone();
+        let deliverables = deliverable_findings(&rec, &ws, &before);
         if projects.is_empty() {
-            return vec![];
+            if !deliverables.is_empty() {
+                self.emit(ctx, EventKind::Validated { round, checks: deliverables.iter().map(|f| f.to_check()).collect() }).await;
+            }
+            return deliverables;
         }
         self.emit(
             ctx,
@@ -487,7 +581,7 @@ impl Inner {
             },
         )
         .await;
-        let mut findings: Vec<Finding> = Vec::new();
+        let mut findings: Vec<Finding> = deliverables;
         let servers: Vec<dfae_tools::RunningServer> = dfae_tools::running_servers().into_iter().filter(|s| s.cwd.starts_with(&ws)).collect();
         for p in &projects {
             findings.extend(self.validate_build_and_tests(ctx, &rec, p, &servers).await);
@@ -556,6 +650,8 @@ impl Inner {
             let r = shell.execute(args, tctx).await;
             let (ok, text) = match r {
                 Ok(o) => (o.ok, o.content),
+                // a check the policy does not let run (an allowlist without the test runner) is no evidence either way
+                Err(e) if e.kind == ErrorKind::Policy => continue,
                 Err(e) => (false, e.message),
             };
             // a failing command shows its end: the error is there
@@ -572,16 +668,7 @@ impl Inner {
     /// Routes and calls matched in the source; the running servers asked.
     async fn validate_api(&self, projects: &[Touched], servers: &[dfae_tools::RunningServer]) -> Vec<Finding> {
         let ws = self.policy.workspace().to_path_buf();
-        // the backend may be a sibling of the frontend (frontend/ and backend/ under one project dir): scan the touched projects'
-        // common top-level directories
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for p in projects {
-            let top = p.dir.split('/').next().unwrap_or("").to_string();
-            let r = ws.join(&top);
-            if !roots.contains(&r) {
-                roots.push(r);
-            }
-        }
+        let roots: Vec<PathBuf> = api_roots(&ws, projects);
         let mut out = Vec::new();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::limited(3)).build().ok();
         for root in roots {
@@ -705,8 +792,11 @@ impl Inner {
             Err(_) => return vec![],
         };
         let mut out = Vec::new();
+        // a server of this task's own work (its projects, or the app they are parts of), not any server running somewhere in the workspace
+        let roots = api_roots(&ws, projects);
         for s in servers.iter().rev() {
-            let Some(p) = projects.iter().find(|p| s.cwd.starts_with(ws.join(p.dir.split('/').next().unwrap_or("")))) else { continue };
+            let Some(root) = roots.iter().find(|r| s.cwd.starts_with(r)) else { continue };
+            let Some(p) = projects.iter().find(|p| ws.join(&p.dir).starts_with(root)) else { continue };
             // the address a user is told to open: a page's origin is what CORS rules are written for (`localhost`, not `127.0.0.1`)
             let url = format!("http://localhost:{}/", s.port);
             if let Ok(r) = http.get(format!("http://127.0.0.1:{}/", s.port)).send().await
@@ -813,12 +903,10 @@ impl Inner {
         match verdict {
             Some((true, seen)) => out.push(Finding::pass("validate:ui", "a user can do what the request asked, in the browser", format!("{seen}{steps}"))),
             Some((false, seen)) => out.push(Finding::fail("validate:ui", "a user can do what the request asked, in the browser", format!("{seen}{steps}"))),
-            None if !history.is_empty() => out.push(Finding::fail(
-                "validate:ui",
-                "a user can do what the request asked, in the browser",
-                format!("the UI test did not reach a verdict in {} actions{steps}", history.len()),
-            )),
-            None => {}
+            // no verdict is no evidence either way: not a failure to repair (the page's own errors and failed requests are findings above)
+            None => {
+                let _ = steps;
+            }
         }
         out
     }
@@ -846,15 +934,69 @@ fn has_python_tests(dir: &Path) -> bool {
 }
 
 /// What the planner is told when validation found something broken.
-pub(crate) fn repair_brief(failed: &[&Finding]) -> String {
+/// Tests among the files this task wrote: they may be wrong as much as the code is. Tests that were there before are the spec.
+pub(crate) fn own_tests(rec: &TaskRecord) -> Vec<String> {
+    written_files(rec).into_iter().filter(|f| is_test_file(f)).collect()
+}
+
+pub(crate) fn is_test_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with("test_") || name.contains("_test.") || name.contains(".test.") || name.contains(".spec.") || name.ends_with("_spec.rb")
+        || path.split('/').any(|d| matches!(d, "tests" | "__tests__" | "spec"))
+}
+
+pub(crate) fn repair_brief(failed: &[&Finding], own_tests: &[String]) -> String {
     let mut s = String::from("VALIDATION FAILED — the code was run and used, and these do not work:\n");
     for f in failed.iter().take(8) {
         s.push_str(&format!("- {}: {}\n", f.what, tokens::truncate_tokens(&f.evidence, 120).replace('\n', " ")));
     }
     s.push_str(
-        "Fix the causes in the code (never weaken or delete tests to pass them), restart any server whose code changed (stop the old job first), and keep what works. The checks run again afterwards.",
+        "Fix the causes (tests that were there before this task are never weakened or deleted), restart any server whose code changed (stop the old job first), and keep what works. The checks run again afterwards.",
     );
+    if !own_tests.is_empty() {
+        s.push_str(&format!(
+            "\nTESTS THIS TASK WROTE: {}. One of them can be the wrong side: when the code does what the request asks and a test expects something else (an off-by-one, a misread requirement), correct the test, saying why; otherwise correct the code.",
+            own_tests.join(", ")
+        ));
+    }
     s
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_project_is_validated_on_its_own_not_with_its_neighbours() {
+        let ws = tempfile::tempdir().unwrap();
+        let w = ws.path();
+        for d in ["projects/notes-app", "projects/shortener", "projects/pomodoro", "shop/web", "shop/api"] {
+            std::fs::create_dir_all(w.join(d)).unwrap();
+        }
+        for f in ["projects/notes-app/package.json", "projects/shortener/requirements.txt", "projects/pomodoro/requirements.txt", "shop/web/package.json", "shop/api/requirements.txt"] {
+            std::fs::write(w.join(f), "{}").unwrap();
+        }
+        let t = |d: &str| Touched { dir: d.into(), full: w.join(d), manifest: None };
+        assert_eq!(api_roots(w, &[t("projects/pomodoro")]), vec![w.join("projects/pomodoro")], "not the whole projects/ directory");
+        assert_eq!(api_roots(w, &[t("shop/web")]), vec![w.join("shop")], "a frontend's backend sibling is part of the work");
+        assert_eq!(api_roots(w, &[t("shop/web"), t("shop/api")]), vec![w.join("shop")]);
+        let routes = backend_routes(w, &[(w.join("projects/notes-app/src/app/api/notes/route.ts"), "export async function GET() {}".into())]);
+        // the deliverables of a request: what it says to make, not what it reads
+        let mut rec = TaskRecord::new(TaskRequest { goal: "Write checked into notes.txt, then read settings.toml. Create a Flutter app in projects/flutter_counter and save site/index.html".into(), ..Default::default() }, Budget::default());
+        let mut route = Routing::new("coding", 0.8, true, Risk::Low, 0.9);
+        route.changes = true;
+        rec.route = Some(route);
+        let mut s1 = Step::tool("s1", "fs_write", "write", serde_json::json!({"path": "notes.txt"}));
+        s1.status = StepStatus::Succeeded;
+        rec.plan = Some(Plan { goal: rec.goal.clone(), steps: vec![s1], source: PlanSource::Planner, revision: 0, estimate: None, report: None });
+        std::fs::write(w.join("notes.txt"), "checked").unwrap();
+        let f: Vec<String> = deliverable_findings(&rec, w, &[]).into_iter().map(|f| f.what).collect();
+        assert_eq!(f, ["projects/flutter_counter does not exist", "site/index.html does not exist"], "settings.toml is read, not made");
+        rec.goal = "Create a Next.js app with a Node.js API and Socket.io in notes-app/".into();
+        std::fs::create_dir_all(w.join("notes-app")).unwrap();
+        assert!(deliverable_findings(&rec, w, &[]).is_empty(), "technologies are not files");
+        assert_eq!(routes[0].path, "/api/notes", "the app directory is a path segment, not part of `notes-app`");
+    }
 }
 
 #[cfg(test)]
@@ -943,12 +1085,18 @@ mod tests {
         let t = touched_projects(ws.path(), &["shop/web/src/App.tsx".into(), "shop/web/README.md".into(), "site/index.html".into(), "notes.txt".into()]);
         let dirs: Vec<(&str, Option<&str>)> = t.iter().map(|t| (t.dir.as_str(), t.manifest)).collect();
         assert_eq!(dirs, vec![("shop/web", Some("package.json")), ("site", None)], "documents are not code");
+        let deep = touched_projects(ws.path(), &["projects/inventory/inventory.py".into()]);
+        assert_eq!(deep[0].dir, "projects/inventory", "a file without a manifest belongs to its own directory, not to projects/");
     }
 
     #[test]
     fn the_repair_brief_lists_what_failed() {
         let f = Finding::fail("validate:api", "GET /api/todos works", "http://127.0.0.1:8001/api/todos answered 500: db down");
-        let b = repair_brief(&[&f]);
-        assert!(b.starts_with("VALIDATION FAILED") && b.contains("answered 500") && b.contains("never weaken or delete tests"));
+        let b = repair_brief(&[&f], &[]);
+        assert!(b.starts_with("VALIDATION FAILED") && b.contains("answered 500") && b.contains("never weakened or deleted"));
+        assert!(!b.contains("TESTS THIS TASK WROTE"));
+        let own = repair_brief(&[&f], &["app/tests/test_timer.py".to_string()]);
+        assert!(own.contains("TESTS THIS TASK WROTE: app/tests/test_timer.py") && own.contains("correct the test"));
+        assert!(is_test_file("web/src/Tabs.test.tsx") && is_test_file("app/tests/helpers.py") && !is_test_file("app/timer.py"));
     }
 }

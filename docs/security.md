@@ -95,6 +95,12 @@ routing, so a mis-classified state-changing request fails closed (its write tool
   sent to be embedded. `DFAE_EMBEDDINGS=hash` keeps it local.
 - **MCP directory** (with `GLAMA_API_KEY`): a few words describing what a request needs are sent to Glama's search; the servers found
   receive the tool calls made to them.
+- **MCP usage guides** (`DFAE_MCP_SKILLS`, default on): to write a server's guide the planner model is sent the server's tool schemas, its
+  instructions and the results of up to three sample calls. Those calls go only to tools the server marks read-only, they skip approval
+  (they cannot change anything), and their results are cleaned like any outside content (lines that read like instructions are dropped)
+  before the planner sees them. The guide, which may name things the calls returned (a team, a status), is kept in
+  `~/.local/share/dfae/mcp-skills/`, outside the workspace, and the errors calls returned are added to it. A server's guide is written
+  from what that server says about itself, so it is trusted no more than the server's own tool descriptions.
 - **MCP sign-ins** are mcpc's. With no keyring (any container) mcpc keeps OAuth tokens in plain files under its home, mode 0600, and
   its bridges inherit its environment. So in compose it runs in the `mcpc` container as its own user with its own volume: the agent's
   commands (the engine's user, in the engine's container) cannot read them. The engine reaches the broker's API with
@@ -104,6 +110,15 @@ routing, so a mis-classified state-changing request fails closed (its write tool
   0.8.0 does not check `state` on a pasted answer itself); PKCE (S256) means a code issued for another login cannot be redeemed.
   Run directly with mcpc installed, the engine runs mcpc as its own user: then the agent's commands *can* read the sign-ins, so do
   that only on a machine where the agent is trusted, or set `DFAE_MCPC_BROKER_URL`.
+  Only mcpc ends a sign-in: the engine signs out of a server only when mcpc reports the session `unauthorized` (the provider refused
+  the tokens and refreshing them failed). A call the server refuses with 401/403 (another team's data, a scope not granted) fails as
+  that call, so an agent cannot sign the user out, and have them asked to sign in again, by making one.
+- **Keys in the environment and PID 1.** Every key reaches the engine through its environment, and the agent's commands run as the
+  engine's user. The engine is non-dumpable (its `/proc/<pid>/environ` and memory belong to root), and in the image it is also its
+  own init: an ordinary init such as tini runs as that user with a dumpable copy of the whole environment, so `cat /proc/1/environ`
+  from a shell command would hand out every key (`DFAE_API_TOKEN` and `DFAE_MCPC_BROKER_TOKEN` among them, and with them the whole API
+  and the sign-ins). `dfae-server` as PID 1 makes itself non-dumpable, forks, and the parent only reaps and passes signals on. Do not
+  put another init in front of it (compose `init: true`, a `tini` entrypoint).
 - **GLiNER / GLiNER-PII / Postgres** are local services in the compose network.
 - `http_get` contacts the domains the policy allows; with `open_web = true` any public host (never private ranges). `web_search` calls fixed third-party backends (SearXNG/Brave if configured, DuckDuckGo, Wikipedia) through the same private-address and size/time guards. What you search for, and any URL you fetch, leaves the machine.
 

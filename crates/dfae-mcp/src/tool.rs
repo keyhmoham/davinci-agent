@@ -66,7 +66,7 @@ impl McpTool {
         let read_only = ann.read_only == Some(true);
         let destructive = ann.destructive == Some(true);
         let desc = remote.description.clone().unwrap_or_default();
-        let desc: String = desc.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+        let desc: String = desc.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1200).collect();
         let mut keywords: Vec<String> = vec![server.replace('_', " "), "mcp".into()];
         keywords.extend(remote.name.split(['_', '-', '.']).filter(|w| w.len() > 2).map(String::from));
         let meta = ToolMetadata {
@@ -98,7 +98,8 @@ impl McpTool {
     fn arguments(&self, input: &Value) -> Value {
         let mut out = Map::new();
         for (k, v) in input.as_object().into_iter().flatten() {
-            if v.is_null() {
+            // an empty value is no value: `team: ""` is not "every team" to a service, it is a filter on a team named ""
+            if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
                 continue;
             }
             let v = match (self.shapes.get(k), v) {
@@ -134,7 +135,7 @@ fn params_of(schema: &Value) -> (Vec<ParamSpec>, HashMap<String, Shape>) {
             let kind = p.get("type").and_then(|t| t.as_str()).unwrap_or("value");
             desc = format!("{desc} (JSON {kind})").trim().to_string();
         }
-        let desc: String = desc.chars().take(240).collect();
+        let desc: String = desc.chars().take(400).collect();
         let mut spec = ParamSpec::new(name, ty.unwrap_or(ParamType::String), required.contains(&name.as_str()), &desc);
         if let Some(d) = p.get("default").filter(|d| !d.is_null()) {
             spec = spec.default(d.clone());
@@ -160,12 +161,46 @@ impl Tool for McpTool {
         };
         match result {
             Ok(r) if r.is_error => Err(ToolError::new(ErrorKind::Other, if r.text.is_empty() { "the tool reported an error".into() } else { clip(&r.text) })),
-            Ok(r) => Ok(ToolOutput::ok(if r.text.is_empty() { "(the tool returned no content)".into() } else { clip(&r.text) })),
+            Ok(r) => Ok(ToolOutput::ok(if r.text.is_empty() { "(the tool returned no content)".into() } else { clip(&prune_json(&r.text)) })),
             Err(McpError::Rpc { code: -32602, message }) => Err(ToolError::new(ErrorKind::InvalidArgs, message)),
             Err(McpError::Timeout(s)) => Err(ToolError::new(ErrorKind::Timeout, format!("the MCP server did not answer within {s}s"))),
             Err(e @ McpError::Transport(_)) => Err(ToolError::new(ErrorKind::Transient, e.to_string())),
             Err(e) => Err(ToolError::new(ErrorKind::Other, e.to_string())),
         }
+    }
+}
+
+/// A JSON result without the fields that say nothing (`null`, `""`, `[]`, `{}`), written compactly: an API's record carries a dozen
+/// empty fields (seen: a Linear issue's seven `sla*: null`), which cost the model as much to read as the ones it needs, and push those
+/// past every limit. Text that is not JSON is returned as it is.
+pub fn prune_json(text: &str) -> String {
+    /// `top`: a field of the result itself, where an empty list is the answer ("comments": [] is "no comments"), not filler.
+    fn prune(v: Value, top: bool) -> Option<Value> {
+        match v {
+            Value::Null => None,
+            Value::String(s) if s.is_empty() => None,
+            Value::Array(a) => {
+                let a: Vec<Value> = a.into_iter().filter_map(|x| prune(x, false)).collect();
+                (top || !a.is_empty()).then_some(Value::Array(a))
+            }
+            Value::Object(m) => {
+                let m: Map<String, Value> = m.into_iter().filter_map(|(k, v)| prune(v, false).map(|v| (k, v))).collect();
+                (!m.is_empty()).then_some(Value::Object(m))
+            }
+            other => Some(other),
+        }
+    }
+    let t = text.trim();
+    if !(t.starts_with('{') || t.starts_with('[')) {
+        return text.to_string();
+    }
+    match serde_json::from_str::<Value>(t) {
+        Ok(Value::Object(m)) => {
+            let m: Map<String, Value> = m.into_iter().filter_map(|(k, v)| prune(v, true).map(|v| (k, v))).collect();
+            Value::Object(m).to_string()
+        }
+        Ok(v) => prune(v.clone(), true).unwrap_or(v).to_string(),
+        Err(_) => text.to_string(),
     }
 }
 
@@ -193,6 +228,16 @@ mod tests {
         assert_eq!(server_of("fs_read"), None);
         assert!(tool_name("s", &"x".repeat(200)).len() <= 64);
         assert_eq!(slug("  --Foo.Bar  "), "foo_bar");
+    }
+
+    #[test]
+    fn empty_fields_are_pruned_from_json_results() {
+        let r = prune_json(r#"{"issues":[{"id":"DEC-1","slaBreachesAt":null,"labels":[],"description":"","priority":{"value":0,"name":"None"}}],"cursor":null}"#);
+        assert_eq!(r, r#"{"issues":[{"id":"DEC-1","priority":{"name":"None","value":0}}]}"#);
+        assert_eq!(prune_json("plain text: null"), "plain text: null");
+        assert_eq!(prune_json(r#"{"comments": [], "hasNextPage": false}"#), r#"{"comments":[],"hasNextPage":false}"#, "an empty list is the answer: none");
+        assert_eq!(prune_json("[]"), "[]");
+        assert_eq!(prune_json(r#"{"ok":false,"n":0}"#), r#"{"n":0,"ok":false}"#, "false and 0 say something");
     }
 
     #[test]

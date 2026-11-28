@@ -2,7 +2,7 @@
 //! tool registry, and the finding of new ones on demand.
 
 use crate::broker::{Broker, BrokerError, DirectBroker};
-use crate::client::{CallResult, McpClient, McpError, Spec};
+use crate::client::{CallResult, McpClient, McpError, RemoteTool, Spec};
 use crate::glama::{AuthType, Connector, Detail, DirTool, Glama, GlamaError};
 use crate::tool::{McpTool, server_of, slug};
 use dfae_tools::ToolRegistry;
@@ -43,6 +43,10 @@ impl Link {
 
     fn locked(&self) -> bool {
         self.locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn unlock(&self) {
+        self.locked.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     async fn client(&self) -> Result<Arc<McpClient>, McpError> {
@@ -148,6 +152,8 @@ pub struct Server {
     signed_in: bool,
     link: Arc<Link>,
     tools: Mutex<Vec<String>>,
+    /// Each tool as the server lists it (full description, input schema, annotations), by the engine's name for it.
+    specs: Mutex<Vec<(String, RemoteTool)>>,
     doc: Mutex<String>,
     error: Mutex<Option<String>>,
     instructions: Mutex<Option<String>>,
@@ -159,6 +165,19 @@ pub struct Server {
 pub struct ToolView {
     pub name: String,
     pub description: String,
+}
+
+/// A tool of a server as the server documents it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolDoc {
+    /// The engine's name (`mcp__<server>__<tool>`).
+    pub name: String,
+    /// The server's own name for it.
+    pub remote: String,
+    pub description: String,
+    pub schema: serde_json::Value,
+    pub read_only: bool,
+    pub destructive: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +429,7 @@ impl McpHub {
                     always,
                     signed_in,
                     tools: Mutex::new(vec![]),
+                    specs: Mutex::new(vec![]),
                     doc: Mutex::new(String::new()),
                     error: Mutex::new(None),
                     instructions: Mutex::new(None),
@@ -446,15 +466,18 @@ impl McpHub {
                 let vetted = server.source != Source::Glama;
                 let mut taken: Vec<String> = self.registry.names();
                 let mut names = Vec::new();
+                let mut specs = Vec::new();
                 let mut doc = format!("{} {}", server.name.replace('_', " "), server.description);
                 for t in &listed {
                     let tool = McpTool::new(&server.name, t, server.link.clone(), vetted, &mut taken);
                     let meta = dfae_core::Tool::metadata(&tool);
                     doc.push_str(&format!(" {} {}", t.name.replace(['_', '-'], " "), t.description.clone().unwrap_or_default()));
                     names.push(meta.name.clone());
+                    specs.push((meta.name.clone(), t.clone()));
                     self.registry.register(Arc::new(tool));
                 }
                 *server.tools.lock() = names;
+                *server.specs.lock() = specs;
                 *server.doc.lock() = doc;
                 *server.instructions.lock() = instructions;
                 *server.error.lock() = None;
@@ -510,6 +533,36 @@ impl McpHub {
         self.servers.read().get(server).and_then(|s| s.instructions.lock().clone())
     }
 
+    /// Every tool of a server as the server documents it: what a usage guide for the server is written from.
+    pub fn tool_docs(&self, server: &str) -> Vec<ToolDoc> {
+        let Some(s) = self.servers.read().get(server).cloned() else { return vec![] };
+        let specs = s.specs.lock().clone();
+        specs
+            .into_iter()
+            .map(|(name, t)| {
+                let ann = t.annotations.clone().unwrap_or_default();
+                ToolDoc {
+                    name,
+                    remote: t.name.clone(),
+                    description: t.description.clone().unwrap_or_default(),
+                    schema: t.input_schema.clone(),
+                    read_only: ann.read_only == Some(true),
+                    destructive: ann.destructive == Some(true),
+                }
+            })
+            .collect()
+    }
+
+    /// What a server is, in its own words and the directory's: the description it was added with.
+    pub fn description(&self, server: &str) -> String {
+        self.servers.read().get(server).map(|s| s.description.clone()).unwrap_or_default()
+    }
+
+    /// Where usage guides of servers are kept: `mcp-skills/` beside the state file (none without one).
+    pub fn skills_dir(&self) -> Option<PathBuf> {
+        self.cfg.state_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("mcp-skills"))
+    }
+
     pub fn tools_of(&self, server: &str) -> Vec<String> {
         self.servers.read().get(server).map(|s| s.tools.lock().clone()).unwrap_or_default()
     }
@@ -536,12 +589,22 @@ impl McpHub {
     }
 
     /// Directory servers that refused a call for want of credentials are forgotten, and their endpoints never connected again. A
-    /// server the user signed in to whose sign-in no longer works (refused, and not refreshed) is forgotten with its sign-in: it is
-    /// offered for a new sign-in the next time it is needed.
+    /// server the user signed in to whose sign-in no longer works is forgotten with its sign-in: it is offered for a new sign-in the
+    /// next time it is needed.
+    ///
+    /// "No longer works" is mcpc's to say (its session is `unauthorized`: the provider refused the tokens and refreshing them failed),
+    /// never a refused call's alone. A 401 or 403 also answers a call that is simply not allowed (another team's data, a scope not
+    /// granted, an admin-only tool), and which call is made is up to the agent: were that enough, the agent could end the user's
+    /// sign-in, and have them asked to sign in again, by making one.
     pub async fn forget_locked(&self) {
         let locked: Vec<Arc<Server>> =
             self.servers.read().values().filter(|s| s.link.locked() && (s.source == Source::Glama || s.signed_in)).cloned().collect();
         for s in locked {
+            if s.signed_in && matches!(s.spec, Spec::Http { .. }) && !self.broker.unauthorized(&s.name).await {
+                tracing::info!(server = %s.name, "an MCP server refused a call, but the sign-in still holds: it is kept");
+                s.link.unlock();
+                continue;
+            }
             if let (true, Spec::Http { url, .. }) = (s.signed_in, &s.spec) {
                 tracing::info!(server = %s.name, "the sign-in to an MCP server no longer works: the user is asked again next time");
                 self.broker.logout(url).await;
@@ -929,6 +992,14 @@ impl McpHub {
             .map_err(|e| format!("signed in, but {title} could not be opened: {e}"))?;
         self.save();
         Ok(Found { server: server.name.clone(), title, listing: listing.unwrap_or_default(), tools: self.tools_of(&server.name), known: false })
+    }
+
+    /// The provider's authorization URL for the sign-in `state`, while it is still waiting: where the engine's short sign-in link
+    /// sends the browser. Only links this hub started (no open redirect).
+    pub fn sign_in_url(&self, state: &str) -> Option<String> {
+        let pending = self.pending.lock();
+        let p = pending.get(state)?;
+        (p.started.elapsed() < SIGN_IN_TTL && matches!(*p.status.borrow(), SignInState::Waiting)).then(|| p.url.clone())
     }
 
     /// The provider sent the user's browser back with `query` (`code`, `state`, `iss`, or `error`) to somewhere other than mcpc's

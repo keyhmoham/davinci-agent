@@ -401,6 +401,21 @@ in a request that has something to do counts too, and so does saying "MCP"). The
    parsed before the call) and **attaches them to that task only** — the planner's catalogue for an unrelated request never lists them;
 4. the planner plans with them, the worker binds their arguments, and a tool call is a normal step (retried, verified, re-planned).
 
+**Usage guides (skills), written on demand.** A tool list says what each tool is, not how a service's tools are used together: shown only
+the list, the agent planned "no tool lists issues" (with `list_issues` cut from a 38-tool server), and called `list_issues({})` for "my open
+issues" (every filter of an outside service is optional, so no argument was ever asked for). The first time a task uses a server, the
+planner model writes its guide: purpose, the core tools, the conventions of its parameters (`"me"` for the user, which parameters exclude each
+other, pagination), recipes for common requests and a note per tool. It is written from the server's full schemas and its own
+`instructions` (as in EASYTOOL), then checked against up to three **read-only** sample calls and revised (as in DRAFT: explore, learn from
+the results, rewrite). The planner reads the guide with the server's tools, and the core tools are always shown, however big the server.
+The worker, binding one call, reads that tool's part of it, every parameter's description and the rule that it sets every filter the step
+names. An error a call returns (`provide exactly one of issueId, …`) is kept with the guide together with the arguments that then worked,
+and after three new lessons the guide is rewritten with them. Guides live in `~/.local/share/dfae/mcp-skills/<server>.json` and are rewritten
+when the server's tools change; writing one is two planner calls per server version (on the task's ledger, not its call budget).
+`DFAE_MCP_SKILLS=off` turns them off. An MCP result reaches the models compacted: empty fields dropped, a UUID dropped beside the name it
+stands for, long text cut, and a list announced with its size (`issues: 21 records`) and passed on whole when it fits, so an answer to
+"list them" is written from all of them.
+
 A dropped connection is reopened once and the call repeated; a server that is down is not retried for a minute; a search that found nothing
 is not repeated for ten. Servers from the directory ask for approval (`DFAE_APPROVALS=ask`) before any tool that is not read-only;
 the output of every MCP tool is scanned for prompt injection like any other. Servers found are remembered in
@@ -417,7 +432,9 @@ directly and it runs mcpc itself if installed (`npm install -g @apify/mcpc@0.8.0
 fine on your own machine but lets the agent's commands read the sign-ins; without mcpc, only servers that need no sign-in are used.
 
 **Signing in (OAuth).** A server that wants you to sign in is offered in the chat as a link: `sign in  Linear needs you to sign in. Open
-this link, sign in, and the task goes on by itself`. The link is `mcpc login`'s: mcpc does what the [MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+this link, sign in, and the task goes on by itself`. The link is a short one to the engine, `${DFAE_PUBLIC_URL}/v1/mcp/sign-in/<state>`,
+which redirects to the authorization URL `mcpc login` made (often several hundred characters: a terminal that clips or wraps it gives
+the provider a broken `redirect_uri`, and it answers "Invalid redirect URI"; the full URL is still in the event's `url`). mcpc does what the [MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 asks — protected resource metadata (RFC 9728) and authorization server metadata (RFC 8414 / OpenID), its hosted Client ID Metadata
 Document or else dynamic client registration (RFC 7591), PKCE (S256) and resource indicators (RFC 8707). The provider then sends your
 browser to mcpc's callback, `http://127.0.0.1:13316/callback` (or 31613, 16133): compose publishes those ports on the host's loopback to
@@ -476,7 +493,7 @@ Copy [`.env.example`](.env.example) to `.env`. The ones that matter:
 | `WORKER_API_KEY` / `WORKER_MODEL` / `WORKER_PROVIDER` / `WORKER_BASE_URL` | the worker model, configured exactly like the planner (default `glm-5.3-flash`; with no key of its own it uses the planner's when they share a base URL) |
 | `WORKER_PROVIDERS` | gateway providers allowed to serve the worker (default `baseten,nebius,fireworks`: unquantised, zero data retention; `any`: the gateway chooses) |
 | `PLANNER_MAX_TOKENS` / `WORKER_MAX_TOKENS` / `WORKER_CONTENT_MAX_TOKENS` | output limits: a plan; ordinary worker work (800); a file's content (16000) |
-| `GLAMA_API_KEY` | turns on MCP discovery (see *MCP servers*); `DFAE_MCP_AUTO=off`, `DFAE_MCP_MAX_AUTO`, `DFAE_MCP_TIMEOUT_SECS`, `DFAE_MCP_STATE`, `DFAE_MCP_KEY_<SLUG>`, `DFAE_MCP_SERVERS` tune it |
+| `GLAMA_API_KEY` | turns on MCP discovery (see *MCP servers*); `DFAE_MCP_AUTO=off`, `DFAE_MCP_MAX_AUTO`, `DFAE_MCP_TIMEOUT_SECS`, `DFAE_MCP_STATE`, `DFAE_MCP_KEY_<SLUG>`, `DFAE_MCP_SERVERS`, `DFAE_MCP_SKILLS=off` tune it |
 | `DFAE_MCPC_BROKER_TOKEN` | shared by the engine and the `mcpc` broker that authenticates and opens MCP servers (`./dfae` makes one); `DFAE_MCPC_BROKER_URL`, `DFAE_MCPC=auto\|off`, `DFAE_MCPC_BIN`, `DFAE_MCPC_HOME`, `DFAE_MCPC_CALLBACK_PORT` tune it |
 | `PLANNER_REASONING` / `WORKER_REASONING` | thinking effort of a hosted model: `off`, `low`, `medium`, `high` (both default `low`; GLM-5.3-Flash cannot turn thinking off). `PLANNER_REASONING_HARD` (default `medium`) applies from the second re-plan; `PLANNER_REASONING_ADAPTIVE=on` sets effort from the request's complexity instead (measured worse, off by default) |
 | `*_TIMEOUT_SECS`, `PLANNER_PROMPT_CACHE` | request timeouts; whether an endpoint caches repeated prompt prefixes (known: Anthropic, `api.openai.com`, Vercel AI Gateway; `on` declares another; three misses turn the cacheable prefix off) |

@@ -148,7 +148,8 @@ async fn medium_tasks_are_planned_by_the_external_model_and_carried_out_by_the_l
     }
     let phases: Vec<String> =
         events(&r, &t.task_id).into_iter().filter_map(|e| if let EventKind::Phase { phase, .. } = e { Some(phase) } else { None }).collect();
-    assert_eq!(phases, ["planning", "acting", "reviewing"]);
+    // the effort the request was given is said first (no brief in the hermetic config: it is one more scripted call)
+    assert_eq!(phases, ["effort", "planning", "acting", "reviewing"]);
 }
 
 #[tokio::test]
@@ -1170,4 +1171,41 @@ async fn a_page_the_content_writer_did_not_return_is_written_again_never_bound_i
     assert_eq!(reqs.iter().filter(|q| q.purpose == "content").count(), 2);
     assert_eq!(reqs.iter().filter(|q| q.purpose == "bind").count(), 0, "content is never bound inside JSON");
     assert!(std::fs::read_to_string(r.ws.path().join("site/index.html")).unwrap().contains("Crypto exchange"));
+}
+
+#[tokio::test]
+async fn a_complex_request_is_restated_as_a_brief_that_the_planner_and_the_record_carry() {
+    let r = rig(false, |c| c.brief = "always".into());
+    std::fs::write(r.ws.path().join("config.toml"), "[server]\nhost = \"0.0.0.0\"\nport = 8080\n").unwrap();
+    let typo = "Read config.toml, work out which port the servce listens on, and write only that port number into ports.txt";
+    // the brief: one worker call before planning
+    r.worker.push(
+        &json!({"goal": "Write the port the service in config.toml listens on into ports.txt", "deliverables": ["ports.txt holding only the port"],
+            "acceptance": ["ports.txt contains 8080 and nothing else"], "constraints": ["leave config.toml unchanged"], "assumptions": [],
+            "corrected": "Read config.toml, work out which port the service listens on, and write only that port number into ports.txt"})
+        .to_string(),
+    );
+    r.planner.push(
+        &json!({"steps": [
+            {"id": "s1", "do": "read config.toml", "tool": "fs_read", "expect": "shows the server port"},
+            {"id": "s2", "do": "extract the port number from the content of config.toml", "tool": null, "after": ["s1"]},
+            {"id": "s3", "do": "write the port number to ports.txt", "tool": "fs_write", "after": ["s2"]}
+        ]})
+        .to_string(),
+    );
+    r.worker.push("8080");
+    r.worker.push("8080");
+    r.worker.push("Wrote 8080 to ports.txt.");
+    let t = run(&r, typo).await;
+    assert_eq!(t.status, TaskStatus::Completed, "{:?} / {:?}", t.error, t.final_answer);
+    assert_eq!(std::fs::read_to_string(r.ws.path().join("ports.txt")).unwrap(), "8080");
+    // the brief was written by the worker before planning, and the planner planned from the request and the brief
+    assert_eq!(r.worker.requests.lock()[0].purpose, "brief");
+    let user = r.planner.requests.lock()[0].messages[0].content.clone();
+    assert!(user.contains("BRIEF (the system's reading") && user.contains("Acceptance: ports.txt contains 8080"), "{user}");
+    assert!(user.contains("Request, typos fixed: Read config.toml, work out which port the service listens on"), "{user}");
+    // the record keeps the request as written, and the brief beside it
+    assert_eq!(t.goal, typo);
+    assert!(t.brief.as_deref().unwrap().contains("Constraints: leave config.toml unchanged"));
+    assert!(t.effort.is_some());
 }

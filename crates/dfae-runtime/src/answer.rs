@@ -28,7 +28,10 @@ pub fn evidence_block(rec: &TaskRecord, per_step_tokens: usize) -> String {
                 "{} {}: {}",
                 s.id,
                 label(s),
-                tokens::truncate_middle(s.summary.as_deref().or(s.output.as_deref()).unwrap_or(""), per_step_tokens)
+                {
+                    let text = s.summary.as_deref().or(s.output.as_deref()).unwrap_or("");
+                    tokens::truncate_middle(text, crate::quarantine::records_cap(text, per_step_tokens))
+                }
             )),
             StepStatus::Failed => lines.push(format!("{} {} FAILED: {}", s.id, label(s), s.error.as_deref().unwrap_or("error"))),
             StepStatus::Skipped => lines.push(format!("{} SKIPPED", s.id)),
@@ -82,7 +85,11 @@ pub fn templated_answer(rec: &TaskRecord, exec_error: Option<&str>) -> String {
     } else {
         let changed = ok.iter().any(|s| s.tool.as_deref().is_some_and(|t| CHANGES.contains(&t)));
         for s in &ok {
-            if changed && s.tool.as_deref().is_some_and(|t| LOOKS.contains(&t)) {
+            // (nor is what an outside service or the web returned when it was read to be written somewhere, or for a later step to work on:
+            // what that step made of it is the answer, not the data — seen: a report's 51 source records dumped as the reply)
+            let looked = s.tool.as_deref().is_some_and(|t| LOOKS.contains(&t) || dfae_mcp::server_of(t).is_some() || matches!(t, "web_search" | "http_get" | "web_fetch"));
+            let consumed = ok.iter().any(|o| o.depends_on.contains(&s.id));
+            if looked && (changed || consumed) {
                 continue;
             }
             // a step that changed something says what it did in one line ("wrote 2070 bytes to site/index.html"): its arguments
@@ -120,9 +127,16 @@ pub fn templated_answer(rec: &TaskRecord, exec_error: Option<&str>) -> String {
 
 fn compact_args(v: &serde_json::Value) -> String {
     match v {
-        serde_json::Value::Object(m) => {
-            m.iter().map(|(k, x)| format!("{k}={}", x.as_str().map(String::from).unwrap_or_else(|| x.to_string()))).collect::<Vec<_>>().join(" ")
-        }
+        serde_json::Value::Object(m) => m
+            .iter()
+            .map(|(k, x)| match x.as_str() {
+                // a script is what ran, not what the user reads: its output follows
+                Some(s) if s.lines().count() > 3 => format!("{k}=<a script of {} lines>", s.lines().count()),
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={x}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
         other => other.to_string(),
     }
 }
@@ -153,10 +167,17 @@ static BACKTICK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]{2,80})
 pub fn ungrounded_claims(answer: &str, evidence: &str, goal: &str) -> Vec<String> {
     let norm = |s: &str| s.replace(',', "");
     let (ev, gl) = (norm(evidence), norm(goal));
+    let known: Vec<f64> = {
+        let mut v: Vec<f64> = NUMBER.find_iter(&ev).chain(NUMBER.find_iter(&gl)).filter_map(|m| m.as_str().parse::<f64>().ok()).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v.dedup();
+        v.truncate(300);
+        v
+    };
     let mut out: Vec<String> = Vec::new();
     let mut check = |tok: &str| {
         let t = norm(tok);
-        if !(ev.contains(&t) || gl.contains(&t)) && !out.contains(&tok.to_string()) {
+        if !(ev.contains(&t) || gl.contains(&t)) && !derived(&t, &known) && !out.contains(&tok.to_string()) {
             out.push(tok.to_string());
         }
     };
@@ -187,6 +208,34 @@ pub fn ungrounded_claims(answer: &str, evidence: &str, goal: &str) -> Vec<String
     }
     out.truncate(6);
     out
+}
+
+/// A number the answer worked out from the evidence: the sum, difference, product, ratio or percentage of two numbers it has, or the
+/// sum of three, as rounded to the decimals the answer shows (seen flagged as unfounded: 13.1 − 0.5 = 12.6, and 26 of 51 = 50.98%).
+pub fn derived(token: &str, known: &[f64]) -> bool {
+    let Ok(x) = token.trim_end_matches('%').parse::<f64>() else { return false };
+    let decimals = token.split_once('.').map(|(_, d)| d.trim_end_matches('%').len()).unwrap_or(0) as i32;
+    let tol = 0.5 * 10f64.powi(-decimals) + 1e-9;
+    let near = |v: f64| v.is_finite() && (v - x).abs() <= tol;
+    for (i, &a) in known.iter().enumerate() {
+        for &b in &known[i..] {
+            if near(a + b) || near(b - a) || near(a * b) || (a != 0.0 && (near(b / a) || near(b / a * 100.0))) || (b != 0.0 && (near(a / b) || near(a / b * 100.0))) {
+                return true;
+            }
+        }
+    }
+    if known.len() <= 60 {
+        for i in 0..known.len() {
+            for j in i + 1..known.len() {
+                for k in j + 1..known.len() {
+                    if near(known[i] + known[j] + known[k]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 impl Inner {
@@ -252,6 +301,8 @@ impl Inner {
             plan.steps.iter().filter(|s| s.kind != StepKind::Reasoning).filter_map(|s| s.output.clone()).collect::<Vec<_>>().join("\n");
         // the address of a server a step started is as much a fact as its output: the command said where it listens
         evidence_full.push_str(&served_addresses(&plan));
+        // the date and time every model is told (`NOW: …`) is evidence too: "today is November 28, 2026" is grounded in it
+        evidence_full.push_str(&format!("\n{}\n{}", crate::pipeline::now_line(self.cfg.routines.timezone.as_deref()), chrono::Utc::now().format("%B %-d, %Y %A")));
         let mut from_model = false;
         // a question answered by tool steps alone (the planner left out the step that states the answer) still needs its answer written
         // (also when the request changes something too: "write totals.csv, and which region is highest?" still asks)
@@ -259,7 +310,12 @@ impl Inner {
         // a request that started a server is answered with where to reach it, not with a list of every step (a server started and then
         // replaced on another port would otherwise be listed too)
         let served = !served_addresses(&plan).is_empty() && matches!(plan.source, PlanSource::Planner | PlanSource::Worker | PlanSource::Replan);
-        let text = if exec_err.is_some() || (!plan.has_reasoning() && !self.data_needs_composing(&plan) && !asks && !served) {
+        // a piece of work of several steps that made things (a project, a service, an app) is reported — what was made, where, how it was
+        // checked — not listed step by step: a list of its steps is its install logs (seen: a pip download log as the whole reply)
+        let built = matches!(plan.source, PlanSource::Planner | PlanSource::Worker | PlanSource::Replan | PlanSource::Skill)
+            && crate::validate::written_files(&snapshot).len() >= 2
+            && plan.steps.iter().filter(|s| s.status == StepStatus::Succeeded).count() >= 4;
+        let text = if exec_err.is_some() || (!plan.has_reasoning() && !self.data_needs_composing(&plan) && !asks && !served && !built) {
             templated_answer(&snapshot, exec_err)
         } else if let Some(t) = single_leaf {
             from_model = true;
@@ -268,7 +324,7 @@ impl Inner {
             // The self-hosted model writes the answer first (it is free, and gets the full evidence); the external one
             // is asked only when the draft states a number, path or address that the evidence does not contain.
             let local = if tier == Tier::Planner && self.cfg.economy.answer_local_first && self.models.has(Tier::Worker) {
-                let user = format!("REQUEST: {goal}\nEVIDENCE:\n{}", evidence_block(&snapshot, 800));
+                let user = format!("{}\nREQUEST: {goal}\nEVIDENCE:\n{}", crate::pipeline::now_line(self.cfg.routines.timezone.as_deref()), evidence_block(&snapshot, 800));
                 match self.generate_text(ctx, Tier::Worker, self.gen_request(Tier::Worker, prompts::ANSWER_SYSTEM, user, "answer_local")).await {
                     Ok(t) => {
                         let t = crate::style::compact(t.trim());
@@ -285,7 +341,7 @@ impl Inner {
             } else {
                 // the paid model gets tight evidence; a self-hosted one gets what the steps produced
                 let ev = evidence_block(&snapshot, if tier == Tier::Planner { 220 } else { 300 });
-                let user = format!("REQUEST: {goal}\nEVIDENCE:\n{ev}");
+                let user = format!("{}\nREQUEST: {goal}\nEVIDENCE:\n{ev}", crate::pipeline::now_line(self.cfg.routines.timezone.as_deref()));
                 match self.generate_text(ctx, tier, self.gen_request(tier, prompts::ANSWER_SYSTEM, user, "answer")).await {
                     Ok(t) => {
                         from_model = true;
@@ -329,6 +385,20 @@ impl Inner {
         if let Some(v) = result {
             self.emit(ctx, EventKind::Verification { result: v }).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod derived_tests {
+    use super::*;
+
+    #[test]
+    fn a_number_worked_out_from_the_evidence_is_grounded_and_an_invented_one_is_not() {
+        let ev = "Tokyo high 13.1, Berlin high 0.5; issues: 51 records; completed by Shayan: 26";
+        assert!(ungrounded_claims("Tokyo is warmer by 12.6°C", ev, "").is_empty());
+        assert!(ungrounded_claims("that is 50.98% of all issues", ev, "").is_empty());
+        assert_eq!(ungrounded_claims("Romania has 18,909,000 people", ev, ""), vec!["18,909,000"]);
+        assert!(!derived("12.9", &[0.5, 13.1]), "a near miss is not a derivation");
     }
 }
 

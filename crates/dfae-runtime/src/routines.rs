@@ -381,7 +381,7 @@ impl Inner {
         };
         let meta = self.tools.meta(tool).ok_or_else(|| format!("no {tool} tool"))?;
         match self.policy.check(&meta, &args, false) {
-            dfae_tools::PolicyDecision::Deny(m) => return Err(m),
+            dfae_tools::PolicyDecision::Deny(m) | dfae_tools::PolicyDecision::Invalid(m) => return Err(m),
             dfae_tools::PolicyDecision::RequireApproval(m) if self.cfg.approvals == ApprovalMode::Ask => return Err(format!("needs approval: {m}")),
             _ => {}
         }

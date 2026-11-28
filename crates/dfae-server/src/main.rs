@@ -27,8 +27,15 @@ async fn shutdown() {
     tracing::info!("shutting down");
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+mod init;
+
+fn main() -> anyhow::Result<()> {
+    // PID 1 in a container: become a non-dumpable init first (see `init`), while there is one thread
+    init::become_init();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let cfg = Config::from_env();
     // `dfae-server healthcheck` — used by the container HEALTHCHECK (no curl needed)
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
